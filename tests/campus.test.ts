@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   annualFinancials, annuity, approvalFor, capacity, cloneState, computeDemand, congestion, createInitialState,
-  demandByGroup, deserialize, EVENTS, forecast, formatAction, getPolicy, GOVERNANCE, GROUPS, makePledge, MAX_PLEDGES, modeSplit, nextTurn, outstanding,
+  demandByGroup, deserialize, EMERGENCY_MIN_RATE, EVENTS, forecast, formatAction, getPolicy, GOVERNANCE, GROUPS, makePledge, MAX_PLEDGES, modeSplit, nextTurn, outstanding,
   parcelById, playTurn, POLICIES, policyBlocker, quoteAction, resolveEvent, SCENARIOS, serialize, siteOptions, STAKEHOLDERS,
   stakeholderFactors, stakeholderTarget, standing, submitPolicies, totalTurns, type GameState,
 } from '../src/engine';
@@ -60,6 +60,26 @@ describe('financial identities', () => {
     const taxed = annualFinancials(s, 500, 5);
     expect(taxed.parkingTax).toBe(Math.round(base.permitRevenue * 0.12));
     expect(taxed.net).toBe(base.net - taxed.parkingTax);
+  });
+});
+
+describe('emergency pricing', () => {
+  const ALL_FREE = 'set_permits@faculty=0,staff=0,students=0,visitors=0,hospital=0';
+  it('ends free parking in every permit category once the credit line is exhausted', () => {
+    const s = createInitialState(1, 'hybrid2020');
+    s.cash = -300_000; // Still inside the credit line, so the proposal itself can go ahead.
+    const broke = forecast(s, [ALL_FREE]);
+    expect(broke.lastFinancials!.permitRevenue).toBe(0);
+    for (const g of GROUPS) expect(broke.permits[g], g).toBe(EMERGENCY_MIN_RATE);
+    expect(forecast(nextTurn(broke), []).lastFinancials!.permitRevenue).toBeGreaterThan(0);
+  });
+  it('leaves category rates alone while credit remains, and never lowers a rate', () => {
+    const solvent = forecast(createInitialState(1), [ALL_FREE]);
+    for (const g of GROUPS) expect(solvent.permits[g], g).toBe(0);
+    const s = createInitialState(1, 'hybrid2020');
+    s.cash = -2_500_000;
+    s.permits.visitors = 2;
+    expect(forecast(s, []).permits.visitors).toBe(2);
   });
 });
 

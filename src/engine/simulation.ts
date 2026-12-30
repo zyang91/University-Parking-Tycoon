@@ -19,8 +19,11 @@ import { hashPick, nextRandom } from './rng';
 import { snapshot } from './scenarios';
 import { adjustStanding, C, capacity, clamp, cloneState, countParcels, findParcel, hasCommitment, removeCommitment, setParcel, standing } from './state';
 import { concatL, joinL, l } from './text';
-import { averagePayment, computeDemand, spillMitigation } from './travel';
+import { averagePayment, computeDemand, GROUPS, spillMitigation } from './travel';
 import type { EventDef, GameState, HistoryEntry, L, Reaction, StakeholderId } from './types';
+
+/** Lowest permit rate, as a share of the base price, the CFO allows any category once credit runs out. */
+export const EMERGENCY_MIN_RATE = 0.5;
 
 const HALL_NAMES: L[] = [
   l('Hargrove Hall', '哈格罗夫楼'),
@@ -297,13 +300,15 @@ function simulatePeriod(s: GameState, eventRecord: HistoryEntry['event']): GameS
   if (s.cash < -C.CREDIT_LINE) {
     s.price = Math.round(s.price * 1.25);
     if (hasCommitment(s, 'facultyPrivileges')) removeCommitment(s, 'facultyPrivileges');
+    // A zero (or token) category rate would cancel out any increase in the base price.
+    for (const g of GROUPS) s.permits[g] = Math.max(EMERGENCY_MIN_RATE, s.permits[g]);
     s.politicalCapital = clamp(s.politicalCapital - 10);
     adjustStanding(s, 'cfo', -8);
     adjustStanding(s, 'faculty', -6);
     s.turnNotes.push(
       l(
-        `The credit line is exhausted. The CFO imposed emergency pricing: permits rise 25% to $${s.price} and nobody parks free.`,
-        `信贷额度已经用尽。首席财务官实施紧急定价：停车证上涨25%至$${s.price}，任何人不得免费停车。`,
+        `The credit line is exhausted. The CFO imposed emergency pricing: permits rise 25% to $${s.price}, and every category pays at least half that.`,
+        `信贷额度已经用尽。首席财务官实施紧急定价：停车证上涨25%至$${s.price}，每一类人员至少支付半价。`,
       ),
     );
   }
