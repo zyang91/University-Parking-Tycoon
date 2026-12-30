@@ -1,5 +1,4 @@
-import { eraFor, START_YEAR } from './eras';
-import { normalizeSeed } from './rng';
+import { eraFor } from './eras';
 import type {
   Commitment,
   CommitmentId,
@@ -8,11 +7,12 @@ import type {
   L,
   Parcel,
   ParcelType,
-  Snapshot,
+  StakeholderId,
 } from './types';
 
 // v2: all generated text is stored bilingually ({ en, zh }).
-export const SAVE_VERSION = 2;
+// v3: siting, permit categories, governance and scenarios. v2 saves are migrated on load.
+export const SAVE_VERSION = 3;
 
 /** Gameplay constants (illustrative, in constant game dollars). */
 export const C = {
@@ -31,78 +31,6 @@ export const C = {
   CREDIT_LINE: 1_000_000,
   INTEREST_RATE: 0.04,
 };
-
-/** Initial campus layout: 5 columns x 4 rows = 20 parcels x 5 land units = 100 units. */
-const INITIAL_LAYOUT: ParcelType[] = [
-  'vacant', 'academic', 'academic', 'green', 'vacant',
-  'lot', 'academic', 'green', 'academic', 'vacant',
-  'vacant', 'academic', 'green', 'academic', 'lot',
-  'vacant', 'green', 'academic', 'academic', 'vacant',
-];
-
-export function createInitialState(seedInput: number | string): GameState {
-  const seed = normalizeSeed(seedInput);
-  const parcels: Parcel[] = INITIAL_LAYOUT.map((type, id) => ({
-    id,
-    type,
-    since: type === 'academic' ? 1900 : START_YEAR,
-    condition: 100,
-  }));
-  const state: GameState = {
-    version: SAVE_VERSION,
-    seed,
-    rngState: seed,
-    year: START_YEAR,
-    turn: 0,
-    phase: 'briefing',
-    parcels,
-    price: C.BASE_PRICE,
-    cash: 2_000_000,
-    popIndex: 1,
-    transitQuality: 70,
-    demandModifier: 1,
-    inducedDemand: 0,
-    bonusCapacity: 0,
-    ind: {
-      faculty: 60,
-      students: 55,
-      neighborhood: 65,
-      sustainability: 50,
-      autoDependence: C.INITIAL_AUTO_DEP,
-      inertia: 20,
-    },
-    commitments: [],
-    debts: [],
-    counters: {
-      lotsBuilt: 0,
-      garagesBuilt: 0,
-      conversionsToAcademic: 0,
-      conversionsToGreen: 0,
-      committees: 0,
-      priceIncreases: 0,
-      priceCuts: 0,
-      tdmAdopted: 0,
-      programsTerminated: 0,
-      donorGarages: 0,
-      academicBuildingsAdded: 0,
-      academicShortfallTurns: 0,
-    },
-    flags: {},
-    usedEvents: [],
-    demand: C.INITIAL_DEMAND,
-    lastNetRevenue: 0,
-    lastFinancials: null,
-    pendingActions: [],
-    pendingEventId: null,
-    turnNotes: [],
-    turnLog: [],
-    history: [],
-    stats: [],
-    lastReport: null,
-  };
-  state.stats.push(snapshot(state));
-  return state;
-}
 
 export function clamp(v: number, lo = 0, hi = 100): number {
   if (!Number.isFinite(v)) return lo;
@@ -146,40 +74,12 @@ export function capacity(s: GameState): number {
   return Math.max(0, Math.round(cap));
 }
 
-/** Share of parkers who pay nothing (faculty privileges, reserved spaces). */
-export function exemptShare(s: GameState): number {
-  let share = 0;
-  if (hasCommitment(s, 'facultyPrivileges')) share += 0.3;
-  if (hasCommitment(s, 'adminReserved')) share += 0.03;
-  return Math.min(0.6, share);
-}
-
 export function academicLand(s: GameState): number {
   return countParcels(s, 'vacant') * C.LAND_UNITS_PER_PARCEL;
 }
 
 export function landCost(s: GameState): number {
   return eraFor(s.year).landCost;
-}
-
-export function snapshot(s: GameState): Snapshot {
-  const cap = capacity(s);
-  return {
-    year: s.year,
-    capacity: cap,
-    demand: Math.round(s.demand),
-    occupied: Math.round(Math.min(cap, s.demand)),
-    price: Math.round(s.price),
-    cash: Math.round(s.cash),
-    netRevenue: Math.round(s.lastNetRevenue),
-    faculty: Math.round(s.ind.faculty),
-    students: Math.round(s.ind.students),
-    neighborhood: Math.round(s.ind.neighborhood),
-    sustainability: Math.round(s.ind.sustainability),
-    autoDependence: Math.round(s.ind.autoDependence),
-    inertia: Math.round(s.ind.inertia),
-    academicLand: academicLand(s),
-  };
 }
 
 /** Apply a declarative effect bundle with bounds checking. Mutates `s`. */
@@ -190,6 +90,11 @@ export function applyEffects(s: GameState, e: Effects): void {
     const d = e[k];
     if (d) s.ind[k] = clamp(s.ind[k] + d);
   }
+  for (const k of ['president', 'cfo', 'hospital', 'city'] as const) {
+    const d = e[k];
+    if (d) s.rel[k] = clamp(s.rel[k] + d);
+  }
+  if (e.politicalCapital) s.politicalCapital = clamp(s.politicalCapital + e.politicalCapital);
   if (e.transitQuality) s.transitQuality = clamp(s.transitQuality + e.transitQuality);
   if (e.popIndexMult) s.popIndex = Math.max(0.2, s.popIndex * e.popIndexMult);
   if (e.demandModifierMult) s.demandModifier = clamp(s.demandModifier * e.demandModifierMult, 0.3, 1.5);
@@ -208,11 +113,12 @@ export function findParcel(s: GameState, types: ParcelType[]): Parcel | undefine
   return undefined;
 }
 
-export function setParcel(p: Parcel, type: ParcelType, year: number, name?: L): void {
+export function setParcel(p: Parcel, type: ParcelType, year: number, name?: L, variant?: string): void {
   p.type = type;
   p.since = year;
   p.condition = 100;
   p.name = name;
+  p.variant = variant;
 }
 
 /** Deep clone; game state is plain JSON data. */
@@ -224,3 +130,22 @@ export function cloneState(s: GameState): GameState {
 export function inertiaMultiplier(s: GameState): number {
   return 1 + s.ind.inertia / 100;
 }
+
+/** Read or adjust any stakeholder, whichever part of the state holds it. */
+export function standing(s: GameState, who: StakeholderId): number {
+  return who === 'faculty' || who === 'students' || who === 'neighborhood' ? s.ind[who] : s.rel[who];
+}
+export function adjustStanding(s: GameState, who: StakeholderId, delta: number): void {
+  if (who === 'faculty' || who === 'students' || who === 'neighborhood') s.ind[who] = clamp(s.ind[who] + delta);
+  else s.rel[who] = clamp(s.rel[who] + delta);
+}
+
+/** Land beyond the original 20 parcels: rowhouse blocks across Elm Street and a disused rail yard. */
+export const NEIGHBORHOOD_PARCELS = [20, 21, 22, 23];
+export const RAILYARD_PARCELS = [24, 25];
+export const EXPANSION_PARCELS = [...NEIGHBORHOOD_PARCELS, ...RAILYARD_PARCELS];
+
+export function parcelById(s: GameState, id: number): Parcel | undefined {
+  return s.parcels.find((p) => p.id === id);
+}
+export const neighborhoodTaken = (s: GameState) => s.parcels.filter((p) => NEIGHBORHOOD_PARCELS.includes(p.id)).length;

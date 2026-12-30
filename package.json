@@ -16,13 +16,17 @@
     "balance": "vite-node scripts/balance.ts"
   },
   "dependencies": {
+    "@fontsource-variable/red-hat-display": "^6.0.0",
+    "@fontsource-variable/red-hat-text": "^6.0.0",
     "lucide-react": "^0.460.0",
     "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "react-dom": "^18.3.1",
+    "three": "^0.188.0"
   },
   "devDependencies": {
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
+    "@types/three": "^0.188.0",
     "@vitejs/plugin-react": "^6.2.1",
     "typescript": "^5.6.3",
     "vite": "^8.4.4",

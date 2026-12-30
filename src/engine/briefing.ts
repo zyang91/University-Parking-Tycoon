@@ -1,6 +1,6 @@
 import { eraFor } from './eras';
 import { hashPick } from './rng';
-import { academicShortfall } from './simulation';
+import { academicShortfall } from './land';
 import { capacity, countParcels } from './state';
 import { l } from './text';
 import type { GameState, L } from './types';

@@ -1,0 +1,12 @@
+export const P = {
+  grass: 0xa9bf83, grassLight: 0xb7ca92, grassDark: 0x92ad70, meadow: 0xbfc58a,
+  path: 0xe2d8c5, plaza: 0xd9cdb9, curb: 0xcfc5b3, stone: 0xe4d9c3, stoneDark: 0xc6b89e,
+  asphalt: 0x6c7278, asphaltDark: 0x5c6268, line: 0xf0ead9, yellow: 0xe3b04b,
+  brick: 0xb4634a, brickDark: 0x9a5140, brickPink: 0xc6806a, brickTan: 0xc99a72,
+  slate: 0x5b6975, terracotta: 0xb8553d, copper: 0x5f9a88, tar: 0x8d8a83, roofLight: 0xcfc8ba,
+  concrete: 0xcac3b6, concreteDark: 0xaaa397, white: 0xf3eee3, steel: 0x8a949b,
+  glass: 0x4a6a78, glassBlue: 0x5b8a9d, glassPale: 0x9fc3c9,
+  wood: 0xb98a5a, woodDark: 0x86603d, dirt: 0xb79c74, dirtDark: 0x9a8060,
+  leaf: 0x6f9a5b, leafDark: 0x587f4c, leafLight: 0x8fb168, pine: 0x476f55, autumn: 0xd08a45, blossom: 0xe3a9a0,
+  trunk: 0x7a5c43, water: 0x5fa3b1, waterDark: 0x4a8a9b, gold: 0xe0a93f, red: 0xc2483a, blue: 0x2457d6, teal: 0x2f8f8a,
+} as const;

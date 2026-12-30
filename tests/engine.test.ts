@@ -399,7 +399,7 @@ describe('13. bilingual content (English / Chinese)', () => {
       checkL(e.description(s), `event desc ${e.id}`);
       e.choices.forEach((c, i) => {
         checkL(c.label, `event ${e.id} choice ${i}`);
-        checkL(c.detail, `event ${e.id} detail ${i}`);
+        checkL(typeof c.detail === 'function' ? c.detail(s) : c.detail, `event ${e.id} detail ${i}`);
       });
     }
   });
