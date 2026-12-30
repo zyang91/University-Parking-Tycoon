@@ -1,5 +1,5 @@
 import { TDM_COMMITMENTS } from './policies';
-import { capacity, countParcels, hasCommitment } from './state';
+import { capacity, countParcels, hasCommitment, neighborhoodTaken } from './state';
 import { l, money } from './text';
 import type { Ending, GameState, L } from './types';
 
@@ -16,8 +16,8 @@ export const ENDINGS: Record<string, Omit<Ending, 'explanation'>> = {
     id: 'committee',
     title: l('The Committee Enthusiast', '委员会狂热者'),
     summary: l(
-      'After eighty years and an uncountable number of committees, the institution has achieved procedural excellence.',
-      '历经八十年和数不清的委员会，这所大学终于在程序上臻于完美。',
+      'After an uncountable number of committees, the institution has achieved procedural excellence.',
+      '历经数不清的委员会，这所大学终于在程序上臻于完美。',
     ),
   },
   asphalt: {
@@ -72,8 +72,8 @@ export const ENDINGS: Record<string, Omit<Ending, 'explanation'>> = {
     id: 'muddler',
     title: l('The Muddler Through', '得过且过者'),
     summary: l(
-      'Eighty years of incremental decisions produced a campus no one designed and everyone complains about. In other words: a real university.',
-      '八十年的渐进式决策造就了一座没人设计过、人人都抱怨的校园。换句话说：一所真正的大学。',
+      'Decades of incremental decisions produced a campus no one designed and everyone complains about. In other words: a real university.',
+      '几十年的渐进式决策造就了一座没人设计过、人人都抱怨的校园。换句话说：一所真正的大学。',
     ),
   },
 };
@@ -212,6 +212,14 @@ export function evaluate(s: GameState): Evaluation {
       ),
     },
   ];
+  raw.push({
+    label: l('Institutional governance', '机构治理'),
+    score: (s.rel.president + s.rel.cfo + s.rel.hospital + s.rel.city) / 4,
+    note: l(
+      `President ${r(s.rel.president)}, CFO ${r(s.rel.cfo)}, hospital ${r(s.rel.hospital)}, city ${r(s.rel.city)}`,
+      `校长${r(s.rel.president)}，财务${r(s.rel.cfo)}，医院${r(s.rel.hospital)}，市政府${r(s.rel.city)}`,
+    ),
+  });
   const grades: Grade[] = raw.map((g) => ({ ...g, score: r(g.score), grade: grade(g.score) }));
   const overall = r(grades.reduce((acc, g) => acc + g.score, 0) / grades.length);
   return { ending, grades, overall, overallGrade: grade(overall), influences: influences(s) };
@@ -230,6 +238,15 @@ export function influences(s: GameState): L[] {
       ),
     );
   }
+  const taken = neighborhoodTaken(s);
+  if (taken > 0) {
+    out.push(
+      l(
+        `${taken} ${taken === 1 ? 'block' : 'blocks'} of rowhouses across Elm Street became campus. The land eased every later decision except the ones that needed the neighbors.`,
+        `榆树街对面的${taken}个联排住宅街区成了校园。这些土地让后来的每个决定都更容易，除了那些需要邻居点头的决定。`,
+      ),
+    );
+  }
   if (s.flags.annexLot) {
     out.push(
       l(
@@ -242,8 +259,8 @@ export function influences(s: GameState): L[] {
   if (priv) {
     out.push(
       l(
-        `Free faculty parking, granted in ${priv.since}, was never revoked; by 2025 it was simply "how things are."`,
-        `${priv.since}年授予的教职工免费停车从未被取消；到2025年，它已经成了“向来如此”。`,
+        `Free faculty parking, granted in ${priv.since}, was never revoked; by ${s.year} it was simply "how things are."`,
+        `${priv.since}年授予的教职工免费停车从未被取消；到${s.year}年，它已经成了“向来如此”。`,
       ),
     );
   } else if (s.history.some((h) => h.actions.includes('end_facultyPrivileges'))) {

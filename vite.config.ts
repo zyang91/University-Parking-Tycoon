@@ -5,6 +5,8 @@ import react from '@vitejs/plugin-react';
 export default defineConfig({
   base: './',
   plugins: [react()],
+  // Three.js loads as its own chunk after the interface; it is about 670 kB before compression.
+  build: { chunkSizeWarningLimit: 800 },
   test: {
     environment: 'node',
     include: ['tests/**/*.test.ts'],

@@ -78,12 +78,19 @@ export function eraById(id: EraId): EraDef {
 }
 
 /** Length of the turn starting in `year` (the final turn is shortened to end in 2025). */
-export function turnLength(year: number): number {
-  return Math.min(TURN_YEARS, END_YEAR - year);
+export function turnLength(year: number, endYear = END_YEAR): number {
+  return Math.min(TURN_YEARS, endYear - year);
 }
 
-export function totalTurns(): number {
-  let n = 0;
-  for (let y = START_YEAR; y < END_YEAR; y += TURN_YEARS) n++;
-  return n;
+export function totalTurns(startYear = START_YEAR, endYear = END_YEAR): number {
+  return Math.ceil((endYear - startYear) / TURN_YEARS);
 }
+
+/** Municipal bond rate available to the university in each era. */
+export const BOND_RATE: Record<EraId, number> = {
+  postwar: 0.035,
+  expansion: 0.05,
+  institutional: 0.075,
+  reform: 0.05,
+  modern: 0.045,
+};

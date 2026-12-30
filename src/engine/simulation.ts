@@ -4,120 +4,23 @@
  * Turn sequence:
  *   briefing --submitPolicies()--> event --resolveEvent()--> report --nextTurn()--> briefing ... ended
  *
- * DEMAND MODEL (documented):
- *   carShare(a)   = 0.25 + 0.60 · a/100                (a = automobile dependence, 0–100)
- *   e (elasticity)= 0.55 − 0.30 · a/100  (+0.15 with differentiated pricing)
- *   priceTerm(p)  = exp(−e · (p − 100) / 100)          (always decreasing in p)
- *   priceFactor   = x · priceTerm(0) + (1 − x) · priceTerm(p)   (x = exempt share, who park free)
- *   alt           = reduction from transit quality and TDM programs, bounded to [−0.2, 0.6]
- *   demand        = K · popIndex · carShare(a) · priceFactor · (1 − alt) · demandModifier + induced
- *   K is calibrated so 1948 demand = 620 spaces.
- *
- *   Induced demand is a stock that moves 40% per turn toward 35% of spare capacity, so new
- *   supply raises demand gradually rather than one-for-one. Abundant, cheap parking also raises
- *   automobile dependence, which raises carShare in later turns (the slow channel).
+ * The travel model lives in travel.ts, money in finance.ts, and politics in governance.ts. This file
+ * sequences them. Induced demand is a stock that moves 40% per turn toward 35% of spare capacity, so
+ * new supply raises demand gradually rather than one-for-one. Abundant, cheap parking also raises
+ * automobile dependence, which raises the car share in later turns (the slow channel).
  */
-import { eraFor, END_YEAR, turnLength } from './eras';
+import { eraFor, TURN_YEARS, turnLength } from './eras';
 import { getEvent, EVENTS } from './events';
-import { commitmentAnnualCost, getPolicy, isEraAvailable, TDM_COMMITMENTS } from './policies';
+import { annualFinancials } from './finance';
+import { capitalIncome, PLEDGE_TURNS, pledgeBlocker, PLEDGES, STAKEHOLDER_INFO, stakeholderFactors, STAKEHOLDERS, stakeholderTarget, sustainabilityTarget } from './governance';
+import { academicShortfall } from './land';
+import { getPolicy, isEraAvailable, parseAction, quoteAction, TDM_COMMITMENTS } from './policies';
 import { hashPick, nextRandom } from './rng';
-import {
-  C,
-  capacity,
-  clamp,
-  cloneState,
-  countParcels,
-  exemptShare,
-  findParcel,
-  getCommitment,
-  hasCommitment,
-  setParcel,
-  snapshot,
-} from './state';
+import { snapshot } from './scenarios';
+import { adjustStanding, C, capacity, clamp, cloneState, countParcels, findParcel, hasCommitment, removeCommitment, setParcel, standing } from './state';
 import { concatL, joinL, l } from './text';
-import type { EventDef, FinancialBreakdown, GameState, HistoryEntry, L } from './types';
-
-const carShare = (a: number) => 0.25 + 0.6 * (a / 100);
-const DEMAND_K = 620 / carShare(45);
-
-export function elasticity(s: GameState): number {
-  return 0.55 - 0.3 * (s.ind.autoDependence / 100) + (hasCommitment(s, 'differentiatedPricing') ? 0.15 : 0);
-}
-
-export function priceFactor(s: GameState, price = s.price): number {
-  const e = elasticity(s);
-  const term = (p: number) => Math.exp((-e * (p - 100)) / 100);
-  const x = exemptShare(s);
-  return x * term(0) + (1 - x) * term(price);
-}
-
-function legacy(s: GameState, id: Parameters<typeof getCommitment>[1]): number {
-  const c = getCommitment(s, id);
-  if (!c) return 0;
-  return Math.min(1.6, 1 + c.turnsActive * 0.08);
-}
-
-/** Fractional reduction in car commuting from alternatives. */
-export function alternativesReduction(s: GameState): number {
-  const tq = s.transitQuality / 100;
-  let alt = 0.25 * (tq - 0.7); // regional transit baseline relative to 1948
-  alt += 0.12 * (0.4 + tq) * legacy(s, 'transitSubsidy');
-  alt += 0.06 * legacy(s, 'shuttle');
-  const bikeEra = s.year >= 2010 ? 0.08 : s.year >= 1990 ? 0.05 : 0.03;
-  alt += bikeEra * legacy(s, 'bikeInfra');
-  alt += 0.03 * legacy(s, 'carpool');
-  if (hasCommitment(s, 'cashOut')) alt += (0.05 + 0.05 * Math.min(1, s.price / 200)) * legacy(s, 'cashOut');
-  return clamp(alt, -0.2, 0.6);
-}
-
-export function computeDemand(s: GameState): number {
-  const d =
-    DEMAND_K *
-      s.popIndex *
-      carShare(s.ind.autoDependence) *
-      priceFactor(s) *
-      (1 - alternativesReduction(s)) *
-      s.demandModifier +
-    s.inducedDemand;
-  return Math.max(0, Math.round(d));
-}
-
-export function annualFinancials(s: GameState, demand: number, years: number): FinancialBreakdown {
-  const cap = capacity(s);
-  const occupied = Math.min(cap, demand);
-  const compliance = hasCommitment(s, 'enforcement') ? 1.0 : 0.88;
-  const diff = hasCommitment(s, 'differentiatedPricing') ? 1.08 : 1;
-  const permitRevenue = occupied * (1 - exemptShare(s)) * s.price * compliance * diff;
-  const operatingCost = cap * C.OPEX_PER_SPACE;
-  let maintenanceCost = 0;
-  for (const p of s.parcels) {
-    if (p.type === 'lot') maintenanceCost += C.LOT_MAINTENANCE;
-    if (p.type === 'garage') maintenanceCost += C.GARAGE_MAINTENANCE * (p.condition < 40 ? 2 : 1);
-  }
-  const programCost = s.commitments.reduce((sum, c) => sum + commitmentAnnualCost(s, c.id), 0);
-  const debtService = s.debts.reduce((sum, d) => sum + (d.turnsRemaining > 0 ? d.annualPayment : 0), 0);
-  const interest = s.cash < 0 ? -s.cash * C.INTEREST_RATE : 0;
-  const net = permitRevenue - operatingCost - maintenanceCost - programCost - debtService - interest;
-  const r = Math.round;
-  return {
-    permitRevenue: r(permitRevenue),
-    operatingCost: r(operatingCost),
-    maintenanceCost: r(maintenanceCost),
-    programCost: r(programCost),
-    debtService: r(debtService),
-    interest: r(interest),
-    net: r(net),
-    years,
-  };
-}
-
-export function academicTarget(s: GameState): number {
-  return Math.round(8 * Math.pow(s.popIndex, 0.45));
-}
-
-export function academicShortfall(s: GameState): number {
-  return Math.max(0, academicTarget(s) - countParcels(s, 'academic'));
-}
+import { averagePayment, computeDemand, spillMitigation } from './travel';
+import type { EventDef, GameState, HistoryEntry, L, Reaction, StakeholderId } from './types';
 
 const HALL_NAMES: L[] = [
   l('Hargrove Hall', '哈格罗夫楼'),
@@ -136,34 +39,64 @@ const HALL_NAMES: L[] = [
 // Phase transitions
 // ---------------------------------------------------------------------------
 
-/** Apply the chosen policy actions, then draw the turn's random event. */
-export function submitPolicies(prev: GameState, actionIds: string[]): GameState {
+/** Take the agenda through approval and carry out what passes, then draw the turn's event. */
+export function submitPolicies(prev: GameState, actions: string[]): GameState {
   if (prev.phase !== 'briefing') throw new Error(`Cannot submit policies during phase ${prev.phase}`);
   const s = cloneState(prev);
   s.turnNotes = [];
   s.turnLog = [];
+  s.sites = [];
+  s.bridge = { opening: s.cash, capital: 0, grants: 0, event: 0, operating: 0, closing: s.cash };
+  const uses = new Map(s.parcels.map((p) => [p.id, `${p.type}${p.since}`]));
   const applied: string[] = [];
-  for (const id of actionIds.slice(0, 3)) {
-    const p = getPolicy(id);
+  for (const action of actions.slice(0, 3)) {
+    const p = getPolicy(action);
     if (!p || !isEraAvailable(p, s.year)) continue;
-    const reason = p.unavailable?.(s);
+    const { arg } = parseAction(action);
+    const reason = p.unavailable?.(s, arg);
     if (reason) {
       s.turnNotes.push(l(`${p.name.en} could not proceed: ${reason.en}.`, `${p.name.zh}未能实施：${reason.zh}。`));
       continue;
     }
-    const cost = p.cost(s);
+    const { cost, approval } = quoteAction(s, action)!;
     if (cost > 0 && s.cash + C.CREDIT_LINE < cost) {
       s.turnNotes.push(l(`${p.name.en} was abandoned for lack of funds.`, `${p.name.zh}因资金不足而放弃。`));
       continue;
     }
+    if (approval.dead || s.politicalCapital < approval.capital) {
+      s.turnNotes.push(l(`${p.name.en} was voted down.`, `${p.name.zh}在表决中被否决。`));
+      continue;
+    }
+    s.politicalCapital -= approval.capital;
     s.cash -= cost;
-    s.turnLog.push(p.apply(s));
-    applied.push(id);
+    s.bridge.capital += cost;
+    const before = s.cash;
+    s.turnLog.push(p.apply(s, arg));
+    s.bridge.grants += s.cash - before;
+    applied.push(action);
   }
+  s.sites = s.parcels.filter((p) => uses.get(p.id) !== `${p.type}${p.since}`).map((p) => p.id);
   s.pendingActions = applied;
   s.pendingEventId = drawEvent(s);
   s.phase = 'event';
   return s;
+}
+
+/** Make a public promise: political capital now, judged two turns later. */
+export function makePledge(prev: GameState, who: StakeholderId): GameState {
+  if (pledgeBlocker(prev, who)) return prev;
+  const s = cloneState(prev);
+  s.pledges.push({ who, madeYear: s.year, dueTurn: s.turn + PLEDGE_TURNS });
+  s.politicalCapital = clamp(s.politicalCapital + 12);
+  adjustStanding(s, who, 5);
+  return s;
+}
+
+/** Where the numbers land if the agenda passes and nothing unexpected happens. Does not consume RNG. */
+export function forecast(prev: GameState, actions: string[]): GameState {
+  const s = submitPolicies(prev, actions);
+  s.pendingEventId = null;
+  return resolveEvent(s, 0);
 }
 
 function eventWeight(e: EventDef, s: GameState): number {
@@ -211,7 +144,9 @@ export function resolveEvent(prev: GameState, choiceIndex: number): GameState {
       if (idx < 0) idx = 0;
     }
     const choice = ev.choices[idx];
+    const before = s.cash;
     const frag = choice.apply(s);
+    s.bridge.event = s.cash - before;
     s.usedEvents.push(ev.id);
     eventRecord = { id: ev.id, title: ev.title, choice: frag };
   }
@@ -222,7 +157,7 @@ export function resolveEvent(prev: GameState, choiceIndex: number): GameState {
 export function nextTurn(prev: GameState): GameState {
   if (prev.phase !== 'report') return prev;
   const s = cloneState(prev);
-  s.phase = s.year >= END_YEAR ? 'ended' : 'briefing';
+  s.phase = s.year >= s.endYear ? 'ended' : 'briefing';
   s.pendingActions = [];
   s.pendingEventId = null;
   return s;
@@ -240,13 +175,14 @@ export function playTurn(s: GameState, actions: string[], eventChoice = 0): Game
 function simulatePeriod(s: GameState, eventRecord: HistoryEntry['event']): GameState {
   const before = s.stats[s.stats.length - 1];
   const era = eraFor(s.year);
-  const years = turnLength(s.year);
+  const years = turnLength(s.year, s.endYear);
   const scale = years / 5;
   const startYear = s.year;
 
   // 1. Exogenous change: population and regional transit.
   s.popIndex *= Math.pow(era.growth, scale);
-  s.transitQuality = clamp(s.transitQuality + era.transitDrift * scale);
+  s.transitQuality = clamp(s.transitQuality + (era.transitDrift + (hasCommitment(s, 'transitPartnership') ? 5 : 0)) * scale);
+  s.sites = [];
   for (const c of s.commitments) c.turnsActive++;
 
   // 2. Academic growth claims land (opportunity cost of parking).
@@ -295,64 +231,20 @@ function simulatePeriod(s: GameState, eventRecord: HistoryEntry['event']): GameS
   s.cash += fin.net * years;
   s.lastNetRevenue = fin.net;
   s.lastFinancials = fin;
+  s.bridge.operating = fin.net * years;
+  s.bridge.closing = s.cash;
 
-  // 5. Political equilibrium: indicators drift 35% toward conditions-based targets.
-  const ex = exemptShare(s);
-  const effPrice = s.price * (1 - ex);
-  const priceGap = (effPrice - 100) / 100;
+  // 5. Political equilibrium: every index drifts 35% toward a target built from named factors.
   const a = s.ind.autoDependence;
-  const green = countParcels(s, 'green');
   const lots = countParcels(s, 'lot');
   const garages = countParcels(s, 'garage');
-  const tdmCount = TDM_COMMITMENTS.filter((id) => hasCommitment(s, id)).length;
-  let spillMitigation = 1;
-  if (hasCommitment(s, 'enforcement')) spillMitigation -= 0.25;
-  if (hasCommitment(s, 'shuttle')) spillMitigation -= 0.2;
-  if (s.flags.residentialPermits) spillMitigation -= 0.3;
-  const spill = shortageRatio * Math.max(0.2, spillMitigation);
-
-  const facultyTarget =
-    63 -
-    shortageRatio * 45 -
-    Math.min(28, Math.max(0, priceGap) * 12 * (0.5 + a / 100)) +
-    Math.max(0, -priceGap) * 8 +
-    (hasCommitment(s, 'facultyPrivileges') ? 10 : 0) -
-    shortfall * 5 +
-    (hasCommitment(s, 'cashOut') ? 3 : 0) +
-    (hasCommitment(s, 'transitSubsidy') ? 2 : 0) -
-    vacancyRatio * 5;
-  const studentTarget =
-    55 -
-    shortageRatio * 15 -
-    Math.max(0, priceGap) * 5 +
-    (hasCommitment(s, 'transitSubsidy') ? 8 : 0) +
-    (hasCommitment(s, 'bikeInfra') ? 5 : 0) +
-    (hasCommitment(s, 'shuttle') ? 5 : 0) +
-    (hasCommitment(s, 'cashOut') ? 2 : 0) +
-    (hasCommitment(s, 'differentiatedPricing') ? 3 : 0) +
-    green * 1.2 -
-    (hasCommitment(s, 'facultyPrivileges') ? 4 : 0) -
-    (hasCommitment(s, 'adminReserved') ? 3 : 0) -
-    (hasCommitment(s, 'enforcement') ? 2 : 0) -
-    shortfall * 2;
-  const neighborhoodTarget =
-    70 -
-    spill * 75 -
-    garages * 3 -
-    lots * 0.5 +
-    green * 1 +
-    (hasCommitment(s, 'sharedParking') ? 4 : 0) +
-    (hasCommitment(s, 'shuttle') ? 3 : 0) +
-    (hasCommitment(s, 'transitSubsidy') ? 2 : 0) -
-    s.counters.academicBuildingsAdded * 0.8;
-  const sustainabilityTarget =
-    88 - a * 0.65 + green * 1.5 - (lots + garages * 2) * 1.3 + tdmCount * 4 + (s.flags.climatePlan ? 5 : 0);
-
+  const tdmCount = Math.min(6, TDM_COMMITMENTS.filter((id) => hasCommitment(s, id)).length);
+  const effPrice = averagePayment(s);
+  const spill = shortageRatio * spillMitigation(s);
   const pull = 0.35 * Math.min(1, scale + 0.2);
-  s.ind.faculty = clamp(s.ind.faculty + pull * (facultyTarget - s.ind.faculty));
-  s.ind.students = clamp(s.ind.students + pull * (studentTarget - s.ind.students));
-  s.ind.neighborhood = clamp(s.ind.neighborhood + pull * (neighborhoodTarget - s.ind.neighborhood));
-  s.ind.sustainability = clamp(s.ind.sustainability + pull * (sustainabilityTarget - s.ind.sustainability));
+  const factors = stakeholderFactors(s, fin);
+  for (const who of STAKEHOLDERS) adjustStanding(s, who, pull * (stakeholderTarget(factors[who]) - standing(s, who)));
+  s.ind.sustainability = clamp(s.ind.sustainability + pull * (sustainabilityTarget(s) - s.ind.sustainability));
 
   // 6. Automobile dependence: abundant cheap parking breeds driving; scarcity and TDM reduce it.
   const supplyTerm = cap >= demand ? Math.min(4, (cap / Math.max(1, demand) - 1) * 12) : -Math.min(3, shortageRatio * 8);
@@ -383,7 +275,8 @@ function simulatePeriod(s: GameState, eventRecord: HistoryEntry['event']): GameS
   for (const p of s.parcels) {
     if (p.type === 'garage') {
       const was = p.condition;
-      p.condition = clamp(p.condition - C.GARAGE_DECAY_PER_TURN * scale);
+      // Solar canopies keep weather off the top deck.
+      p.condition = clamp(p.condition - C.GARAGE_DECAY_PER_TURN * scale * (s.flags.solarCanopy ? 0.75 : 1));
       if (was >= 40 && p.condition < 40) {
         s.turnNotes.push(
           l(
@@ -399,6 +292,21 @@ function simulatePeriod(s: GameState, eventRecord: HistoryEntry['event']): GameS
   // Temporary capacity arrangements expire.
   s.bonusCapacity = Math.round(s.bonusCapacity * 0.5);
   if (s.bonusCapacity < 10) s.bonusCapacity = 0;
+
+  // Past the credit line, the CFO takes the wheel: prices rise whether you like it or not.
+  if (s.cash < -C.CREDIT_LINE) {
+    s.price = Math.round(s.price * 1.25);
+    if (hasCommitment(s, 'facultyPrivileges')) removeCommitment(s, 'facultyPrivileges');
+    s.politicalCapital = clamp(s.politicalCapital - 10);
+    adjustStanding(s, 'cfo', -8);
+    adjustStanding(s, 'faculty', -6);
+    s.turnNotes.push(
+      l(
+        `The credit line is exhausted. The CFO imposed emergency pricing: permits rise 25% to $${s.price} and nobody parks free.`,
+        `信贷额度已经用尽。首席财务官实施紧急定价：停车证上涨25%至$${s.price}，任何人不得免费停车。`,
+      ),
+    );
+  }
 
   // 9. Outcome notes.
   if (shortageRatio > 0.05) {
@@ -422,8 +330,25 @@ function simulatePeriod(s: GameState, eventRecord: HistoryEntry['event']): GameS
     s.turnNotes.push(l('Cash reserves are negative; the department is borrowing at 4% interest.', '现金储备为负，部门正以4%的利率借款。'));
   }
 
-  // 10. History and advance.
-  const endYear = Math.min(END_YEAR, startYear + years);
+  // 10. Pledges fall due, and trust turns into political capital.
+  for (const pl of s.pledges.filter((x) => x.dueTurn <= s.turn + 1)) {
+    const who = STAKEHOLDER_INFO[pl.who].name;
+    const { promise, kept } = PLEDGES[pl.who];
+    if (kept(s)) {
+      adjustStanding(s, pl.who, 8);
+      s.politicalCapital = clamp(s.politicalCapital + 6);
+      s.turnNotes.push(l(`Pledge kept to the ${who.en}: ${promise.en.toLowerCase()}.`, `兑现了对${who.zh}的承诺：${promise.zh}。`));
+    } else {
+      adjustStanding(s, pl.who, -14);
+      s.politicalCapital = clamp(s.politicalCapital - 14);
+      s.turnNotes.push(l(`Pledge broken to the ${who.en}: ${promise.en.toLowerCase()}.`, `违背了对${who.zh}的承诺：${promise.zh}。`));
+    }
+  }
+  s.pledges = s.pledges.filter((x) => x.dueTurn > s.turn + 1);
+  s.politicalCapital = clamp(s.politicalCapital + Math.round(capitalIncome(s) * (years / TURN_YEARS)));
+
+  // 11. History and advance.
+  const endYear = startYear + years;
   const historyText = composeHistory(s, startYear, endYear, eventRecord, { shortageRatio, vacancyRatio, occupied, cap });
   s.history.push({
     year: startYear,
@@ -439,6 +364,15 @@ function simulatePeriod(s: GameState, eventRecord: HistoryEntry['event']): GameS
   s.turn++;
   const after = snapshot(s);
   s.stats.push(after);
+  const reactions: Reaction[] = STAKEHOLDERS.map((who) => {
+    const from = before[who];
+    const to = after[who];
+    const ranked = [...factors[who].factors].sort((x, y) => (to >= from ? y.value - x.value : x.value - y.value));
+    const top = ranked[0];
+    // When no current condition explains the move, an earlier shock is wearing off.
+    const explains = to >= from ? top.value >= 0.5 : top.value <= -0.5;
+    return { who, from, to, reason: explains ? top.label : l('Earlier feelings fading', '此前的情绪逐渐淡去') };
+  });
   s.lastReport = {
     year: startYear,
     endYear,
@@ -447,6 +381,8 @@ function simulatePeriod(s: GameState, eventRecord: HistoryEntry['event']): GameS
     notes: [...s.turnNotes],
     historyText,
     annual: fin,
+    bridge: { ...s.bridge },
+    reactions,
   };
   s.phase = 'report';
   return s;

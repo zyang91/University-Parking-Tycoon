@@ -1,9 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { money as formatMoney, tr, type L, type Lang } from '../engine';
-import { en, zh, type StringKey } from './strings';
 
 export const LANG_KEY = 'university-parking-tycoon:lang';
-const DICTS: Record<Lang, Record<StringKey, string>> = { en, zh };
 
 export const LANGUAGES: { id: Lang; label: string }[] = [
   { id: 'en', label: 'English' },
@@ -21,13 +19,11 @@ function initialLang(): Lang {
   return 'en';
 }
 
-export type Vars = Record<string, string | number>;
-
 export interface I18n {
   lang: Lang;
   setLang: (l: Lang) => void;
-  /** Interface string by key, with {placeholder} substitution. */
-  t: (key: StringKey, vars?: Vars) => string;
+  /** Interface text, written in both languages where it is used. */
+  t: (en: string, zh: string) => string;
   /** Pick the current language from engine-generated bilingual text. */
   tx: (text: L) => string;
   /** Money formatted for the current language. */
@@ -35,11 +31,6 @@ export interface I18n {
 }
 
 const I18nContext = createContext<I18n | null>(null);
-
-export function interpolate(template: string, vars?: Vars): string {
-  if (!vars) return template;
-  return template.replace(/\{(\w+)\}/g, (m, k: string) => (k in vars ? String(vars[k]) : m));
-}
 
 export function I18nProvider({ children }: { children: ReactNode }) {
   const [lang, setLangState] = useState<Lang>(initialLang);
@@ -55,14 +46,14 @@ export function I18nProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
-    document.title = DICTS[lang]['app.title'];
+    document.title = lang === 'zh' ? '大学停车大亨' : 'University Parking Tycoon';
   }, [lang]);
 
   const value = useMemo<I18n>(
     () => ({
       lang,
       setLang,
-      t: (key, vars) => interpolate(DICTS[lang][key] ?? en[key], vars),
+      t: (en, zh) => (lang === 'zh' ? zh : en),
       tx: (text) => tr(text, lang),
       money: (n) => formatMoney(n, lang),
     }),

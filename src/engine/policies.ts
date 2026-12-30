@@ -8,11 +8,17 @@ import {
   hasCommitment,
   inertiaMultiplier,
   landCost,
+  NEIGHBORHOOD_PARCELS,
+  parcelById,
+  RAILYARD_PARCELS,
   removeCommitment,
   setParcel,
 } from './state';
-import { l } from './text';
-import type { CommitmentId, GameState, L, PolicyCategory, PolicyDef } from './types';
+import { approvalFor, BODIES, concessionCost, type Approval } from './governance';
+import { finance, totalDebt } from './finance';
+import { joinL, l } from './text';
+import { GROUPS } from './travel';
+import type { CommitmentId, GameState, GroupId, L, Parcel, ParcelType, PolicyCategory, PolicyDef } from './types';
 import { hashPick } from './rng';
 
 export const MAX_ACTIONS_PER_TURN = 3;
@@ -35,10 +41,24 @@ export const COMMITMENT_LABELS: Record<CommitmentId, L> = {
   enforcement: l('Parking Enforcement', '停车执法'),
   sharedParking: l('Shared Parking Agreement', '共享停车协议'),
   differentiatedPricing: l('Differentiated Permits', '差异化停车证'),
+  transitPartnership: l('Regional Transit Partnership', '区域公交合作'),
+  pedestrianCore: l('Car-Free Avenue', '无车大道'),
+  telework: l('Flexible Work Agreement', '弹性办公协议'),
+  communityFund: l('Community Benefits Agreement', '社区利益协议'),
+};
+
+export const GROUP_LABELS: Record<GroupId, L> = {
+  faculty: l('Faculty', '教师'),
+  staff: l('Staff', '职员'),
+  students: l('Students', '学生'),
+  visitors: l('Visitors', '访客'),
+  hospital: l('Hospital employees', '医院员工'),
 };
 
 /** Commitments that count as alternative-transportation (TDM) programs. */
-export const TDM_COMMITMENTS: CommitmentId[] = ['transitSubsidy', 'bikeInfra', 'shuttle', 'carpool', 'cashOut'];
+export const TDM_COMMITMENTS: CommitmentId[] = [
+  'transitSubsidy', 'bikeInfra', 'shuttle', 'carpool', 'cashOut', 'transitPartnership', 'pedestrianCore', 'telework',
+];
 
 /** Annual recurring cost of each commitment, in game dollars. */
 export function commitmentAnnualCost(s: GameState, id: CommitmentId): number {
@@ -51,6 +71,10 @@ export function commitmentAnnualCost(s: GameState, id: CommitmentId): number {
     case 'cashOut': return Math.round(16000 * p);
     case 'enforcement': return 12000;
     case 'sharedParking': return 18000;
+    case 'transitPartnership': return Math.round(14000 * p);
+    case 'pedestrianCore': return 6000;
+    case 'telework': return Math.round(2000 * p);
+    case 'communityFund': return Math.round(9000 * p);
     default: return 0;
   }
 }
@@ -120,17 +144,33 @@ function landPolicyCost(s: GameState, base: number): number {
   return Math.round(base * landCost(s));
 }
 
-/** Garage construction costs scale with land/construction costs, less than one-for-one. */
-export function garageUpfront(s: GameState): number {
-  return Math.round(300000 * landCost(s) ** 0.6);
-}
-export function garageDebt(s: GameState): number {
-  return Math.round(40000 * landCost(s) ** 0.6);
+/** Total cost, share paid from reserves, for each bond-financed project type. */
+export const PROJECTS = {
+  garage: { total: 800_000, upfront: 0.375 },
+  housing: { total: 520_000, upfront: 0.35 },
+  hospital: { total: 760_000, upfront: 0.35 },
+} as const;
+export type ProjectKind = keyof typeof PROJECTS;
+export const projectFinance = (s: GameState, kind: ProjectKind) => finance(s, PROJECTS[kind].total, PROJECTS[kind].upfront);
+export const garageUpfront = (s: GameState) => projectFinance(s, 'garage').upfront;
+export const garageDebt = (s: GameState) => projectFinance(s, 'garage').annual;
+
+function issueBonds(s: GameState, kind: ProjectKind, name: L): void {
+  const f = projectFinance(s, kind);
+  s.debts.push({ label: l(`${name.en} bonds`, `${name.zh}债券`), annualPayment: f.annual, turnsRemaining: 4, rate: f.rate });
 }
 
-function convertCost(s: GameState, kind: 'academic' | 'green'): number {
-  const fromGarage = countParcels(s, 'lot') === 0;
-  const base = fromGarage ? 520000 : kind === 'academic' ? 110000 : 80000;
+/** The parcel a project will use: the chosen site if it is suitable, else the first suitable one. */
+function siteFor(s: GameState, arg: string | undefined, types: ParcelType[]): Parcel | undefined {
+  if (arg === undefined) return findParcel(s, types);
+  const p = parcelById(s, Number(arg));
+  return p && types.includes(p.type) ? p : undefined;
+}
+const BAD_SITE = l('This site cannot take the project', '该地块不适合此项目');
+
+function convertCost(s: GameState, kind: 'academic' | 'green' | 'clear', arg?: string): number {
+  const fromGarage = siteFor(s, arg, ['lot', 'garage'])?.type === 'garage';
+  const base = fromGarage ? (kind === 'clear' ? 420000 : 520000) : kind === 'academic' ? 110000 : kind === 'green' ? 80000 : 35000;
   return Math.round(base * inertiaMultiplier(s));
 }
 
@@ -183,7 +223,7 @@ function terminationPolicy(id: CommitmentId): PolicyDef {
     id: `end_${id}`,
     name: id === 'facultyPrivileges' ? l('Revoke Faculty Privileges', '取消教职工停车特权') : l(`End ${label.en}`, `终止${label.zh}`),
     category:
-      id === 'facultyPrivileges' || id === 'adminReserved' || id === 'enforcement' || id === 'sharedParking'
+      id === 'facultyPrivileges' || id === 'adminReserved' || id === 'enforcement' || id === 'sharedParking' || id === 'communityFund'
         ? 'administrative'
         : isTdm
           ? 'tdm'
@@ -253,6 +293,10 @@ function terminationPolicy(id: CommitmentId): PolicyDef {
           '解散了停车执法队，各路“创意停车者”欢欣鼓舞',
         );
       }
+      if (id === 'communityFund') {
+        applyEffects(s, { neighborhood: -(8 + legacy), city: -4 });
+        return l('walked away from the community benefits agreement', '退出了社区利益协议');
+      }
       if (id === 'sharedParking') {
         applyEffects(s, { neighborhood: -3 });
         return l('ended the shared parking agreement with the hospital next door', '终止了与隔壁医院的共享停车协议');
@@ -262,6 +306,56 @@ function terminationPolicy(id: CommitmentId): PolicyDef {
     },
   };
 }
+
+const ACADEMIC_NAMES: L[] = [
+  l('Castellan Hall', '卡斯特兰楼'),
+  l('the Orrery Building', '天象仪楼'),
+  l('Larkspur Laboratories', '飞燕草实验室'),
+  l('Tillinghast Hall', '蒂林哈斯特楼'),
+  l('the Mercer Center for Applied Ambiguity', '默瑟应用模糊学中心'),
+  l('Winslow Hall', '温斯洛楼'),
+  l('the Institute for Previous Studies', '前期研究所'),
+];
+const HOUSE_NAMES: L[] = [
+  l('Alder House', '桤木宿舍'),
+  l('Juniper Court', '刺柏苑'),
+  l('Lockwood Residences', '洛克伍德宿舍'),
+  l('Hollis Quad', '霍利斯方院'),
+  l('Rowan House', '花楸宿舍'),
+  l('Mulberry Court', '桑树苑'),
+];
+const CLINIC_NAMES: L[] = [
+  l('the Fairbairn Pavilion', '费尔贝恩诊疗楼'),
+  l('the Ashdown Cancer Center', '阿什当癌症中心'),
+  l('the Whitlock Heart Institute', '惠特洛克心脏研究所'),
+  l('the Meridian Outpatient Tower', '子午线门诊大楼'),
+];
+
+/** The expansion parcel an acquisition will use, if any remain. */
+function landFor(s: GameState, arg: string | undefined, pool: number[]): number | undefined {
+  const open = pool.filter((id) => !parcelById(s, id));
+  return arg === undefined ? open[0] : open.find((id) => id === Number(arg));
+}
+
+export const PERMIT_MIN = 0;
+export const PERMIT_MAX = 2.5;
+
+/** Permit schedules travel inside action ids, e.g. "faculty=1.25,students=0.5". */
+export function encodePermits(p: Record<GroupId, number>): string {
+  return GROUPS.map((g) => `${g}=${p[g]}`).join(',');
+}
+export function parsePermits(arg: string, current: Record<GroupId, number>): Record<GroupId, number> {
+  const next = { ...current };
+  for (const part of arg.split(',')) {
+    const [g, v] = part.split('=');
+    const n = Number(v);
+    if (GROUPS.includes(g as GroupId) && v !== undefined && Number.isFinite(n)) {
+      next[g as GroupId] = Math.max(PERMIT_MIN, Math.min(PERMIT_MAX, Math.round(n * 100) / 100));
+    }
+  }
+  return next;
+}
+const samePermits = (a: Record<GroupId, number>, b: Record<GroupId, number>) => GROUPS.every((g) => a[g] === b[g]);
 
 export const POLICIES: PolicyDef[] = [
   // ---------------- Pricing ----------------
@@ -328,6 +422,43 @@ export const POLICIES: PolicyDef[] = [
     },
   },
 
+  {
+    id: 'set_permits',
+    name: l('Revise Permit Categories', '调整停车证分类价格'),
+    category: 'pricing',
+    description: l(
+      'Set a separate price level for each permit category. Students respond most to price, hospital shift workers least.',
+      '为每类停车证设定不同的价格水平。学生对价格最敏感，医院轮班员工最不敏感。',
+    ),
+    flavor: l('The question of who counts as a visitor has been referred to Philosophy.', '“谁算访客”这一问题已移交哲学系。'),
+    minYear: 1948,
+    tags: [
+      { label: l('Who pays', '谁来付费'), tone: 'neutral' },
+      { label: l('Equity', '公平'), tone: 'neutral' },
+    ],
+    cost: () => 10000,
+    unavailable: (s, arg) => (arg !== undefined && samePermits(s.permits, parsePermits(arg, s.permits)) ? l('No change to the schedule', '价目没有变化') : null),
+    apply: (s, arg) => {
+      const next = parsePermits(arg ?? '', s.permits);
+      const d = (g: GroupId) => (next[g] - s.permits[g]) * (s.price / 100);
+      const cap = (v: number) => Math.max(-10, Math.min(10, v));
+      applyEffects(s, {
+        faculty: cap(-(d('faculty') + d('staff')) * 6),
+        students: cap(-d('students') * 9),
+        hospital: cap(-d('hospital') * 9),
+        neighborhood: cap(-d('visitors') * 2),
+      });
+      const changed = GROUPS.filter((g) => next[g] !== s.permits[g]).map((g) => {
+        const amount = Math.round(s.price * next[g]);
+        return l(`${GROUP_LABELS[g].en.toLowerCase()} $${amount}`, `${GROUP_LABELS[g].zh}$${amount}`);
+      });
+      s.permits = next;
+      if (changed.length === 0) return l('reviewed the permit schedule and left it alone', '审查了停车证价目，未作改动');
+      const list = joinL(changed);
+      return l(`reset permit categories (${list.en})`, `调整了停车证分类价格（${list.zh}）`);
+    },
+  },
+
   // ---------------- Infrastructure ----------------
   {
     id: 'build_lot',
@@ -348,9 +479,12 @@ export const POLICIES: PolicyDef[] = [
       { label: l('Car dependence ↑', '汽车依赖 ↑'), tone: 'bad' },
     ],
     cost: (s) => landPolicyCost(s, 120000),
-    unavailable: (s) => (findParcel(s, ['vacant', 'green']) ? null : l('No vacant or green land left', '已无空地或绿地')),
-    apply: (s) => {
-      const p = findParcel(s, ['vacant', 'green'])!;
+    sites: ['vacant', 'green'],
+    capital: true,
+    unavailable: (s, arg) =>
+      siteFor(s, arg, ['vacant', 'green']) ? null : arg ? BAD_SITE : l('No vacant or green land left', '已无空地或绿地'),
+    apply: (s, arg) => {
+      const p = siteFor(s, arg, ['vacant', 'green'])!;
       const wasGreen = p.type === 'green';
       setParcel(p, 'lot', s.year);
       applyEffects(s, {
@@ -384,14 +518,16 @@ export const POLICIES: PolicyDef[] = [
     ],
     cost: (s) => garageUpfront(s),
     recurring: (s) => garageDebt(s) + C.GARAGE_MAINTENANCE,
-    unavailable: (s) =>
-      findParcel(s, ['vacant', 'lot']) ? null : l('No vacant land or surface lot to build on', '没有可供建设的空地或地面停车场'),
-    apply: (s) => {
-      const p = findParcel(s, ['vacant', 'lot'])!;
+    sites: ['vacant', 'lot'],
+    capital: true,
+    unavailable: (s, arg) =>
+      siteFor(s, arg, ['vacant', 'lot']) ? null : arg ? BAD_SITE : l('No vacant land or surface lot to build on', '没有可供建设的空地或地面停车场'),
+    apply: (s, arg) => {
+      const p = siteFor(s, arg, ['vacant', 'lot'])!;
       const onLot = p.type === 'lot';
       const name = hashPick(GARAGE_NAMES, `${s.seed}-${s.year}-${s.counters.garagesBuilt}`);
       setParcel(p, 'garage', s.year, name);
-      s.debts.push({ label: l(`${name.en} bonds`, `${name.zh}债券`), annualPayment: garageDebt(s), turnsRemaining: 4 });
+      issueBonds(s, 'garage', name);
       applyEffects(s, { faculty: 6, autoDependence: 4, inertia: 7, sustainability: -5, neighborhood: -3 });
       s.counters.garagesBuilt++;
       return onLot
@@ -414,10 +550,12 @@ export const POLICIES: PolicyDef[] = [
       { label: l('Provost grant', '教务长拨款'), tone: 'good' },
       { label: l('Faculty ↓', '教职工 ↓'), tone: 'bad' },
     ],
-    cost: (s) => convertCost(s, 'academic'),
-    unavailable: (s) => (findParcel(s, ['lot', 'garage']) ? null : l('No parking left to convert', '已无可改造的停车设施')),
-    apply: (s) => {
-      const p = findParcel(s, ['lot', 'garage'])!;
+    cost: (s, arg) => convertCost(s, 'academic', arg),
+    sites: ['lot', 'garage'],
+    capital: true,
+    unavailable: (s, arg) => (siteFor(s, arg, ['lot', 'garage']) ? null : arg ? BAD_SITE : l('No parking left to convert', '已无可改造的停车设施')),
+    apply: (s, arg) => {
+      const p = siteFor(s, arg, ['lot', 'garage'])!;
       const wasGarage = p.type === 'garage';
       setParcel(p, 'academic', s.year);
       applyEffects(s, {
@@ -452,10 +590,12 @@ export const POLICIES: PolicyDef[] = [
       { label: l('Neighbors ↑', '邻里 ↑'), tone: 'good' },
       { label: l('Faculty ↓', '教职工 ↓'), tone: 'bad' },
     ],
-    cost: (s) => convertCost(s, 'green'),
-    unavailable: (s) => (findParcel(s, ['lot', 'garage']) ? null : l('No parking left to convert', '已无可改造的停车设施')),
-    apply: (s) => {
-      const p = findParcel(s, ['lot', 'garage'])!;
+    cost: (s, arg) => convertCost(s, 'green', arg),
+    sites: ['lot', 'garage'],
+    capital: true,
+    unavailable: (s, arg) => (siteFor(s, arg, ['lot', 'garage']) ? null : arg ? BAD_SITE : l('No parking left to convert', '已无可改造的停车设施')),
+    apply: (s, arg) => {
+      const p = siteFor(s, arg, ['lot', 'garage'])!;
       const wasGarage = p.type === 'garage';
       setParcel(p, 'green', s.year);
       applyEffects(s, {
@@ -497,6 +637,242 @@ export const POLICIES: PolicyDef[] = [
       for (const p of s.parcels) if (p.type === 'garage' && p.condition < 90) { p.condition = 100; n++; }
       applyEffects(s, { faculty: 1, inertia: 1 });
       return l(`renovated ${n} aging garage${n === 1 ? '' : 's'}`, `翻修了${n}座老化的停车楼`);
+    },
+  },
+
+  {
+    id: 'clear_parking',
+    name: l('Demolish Parking Facility', '拆除停车设施'),
+    category: 'infrastructure',
+    description: l(
+      'Clear a lot or garage and return the land to the vacant bank. Remaining bonds on a garage must still be paid.',
+      '拆除一处停车场或停车楼，土地回归储备。停车楼剩余的债券仍需偿还。',
+    ),
+    flavor: l('The ribbon-cutting committee does not know what to do with a wrecking ball.', '剪彩委员会不知道该拿拆楼铁球怎么办。'),
+    minYear: 1948,
+    tags: [
+      { label: l('Frees land', '释放土地'), tone: 'good' },
+      { label: l('Capacity ↓', '容量 ↓'), tone: 'bad' },
+    ],
+    cost: (s, arg) => convertCost(s, 'clear', arg),
+    sites: ['lot', 'garage'],
+    capital: true,
+    unavailable: (s, arg) => (siteFor(s, arg, ['lot', 'garage']) ? null : arg ? BAD_SITE : l('No parking left to clear', '已无停车设施可拆')),
+    apply: (s, arg) => {
+      const p = siteFor(s, arg, ['lot', 'garage'])!;
+      const wasGarage = p.type === 'garage';
+      const name = p.name;
+      setParcel(p, 'vacant', s.year);
+      applyEffects(s, { faculty: -conversionAnger(s) * 0.8, inertia: -4, autoDependence: -1, sustainability: 2, neighborhood: 1 });
+      return wasGarage
+        ? l(`demolished ${name?.en ?? 'a parking garage'}`, `拆除了${name?.zh ?? '一座停车楼'}`)
+        : l('cleared a surface lot for redevelopment', '清除了一个地面停车场以备再开发');
+    },
+  },
+  {
+    id: 'build_academic',
+    name: l('Academic Building', '教学楼'),
+    category: 'infrastructure',
+    description: l(
+      'Build teaching and research space on a site you choose, before growth chooses one for you. The Provost pays most of the bill.',
+      '在你选定的地块上建造教学科研空间，免得校园增长替你选址。大部分费用由教务长承担。',
+    ),
+    flavor: l('The naming rights were sold before the foundations were poured.', '地基还没浇，冠名权已经卖掉了。'),
+    minYear: 1948,
+    tags: [
+      { label: l('Academic space ↑', '教学空间 ↑'), tone: 'good' },
+      { label: l('Uses land', '占用土地'), tone: 'bad' },
+    ],
+    cost: (s) => landPolicyCost(s, 90000),
+    sites: ['vacant', 'green'],
+    capital: true,
+    unavailable: (s, arg) => (siteFor(s, arg, ['vacant', 'green']) ? null : arg ? BAD_SITE : l('No open land left', '已无空地')),
+    apply: (s, arg) => {
+      const p = siteFor(s, arg, ['vacant', 'green'])!;
+      const wasGreen = p.type === 'green';
+      const name = hashPick(ACADEMIC_NAMES, `${s.seed}-${s.year}-${p.id}`);
+      setParcel(p, 'academic', s.year, name);
+      applyEffects(s, { president: 5, faculty: 2, sustainability: wasGreen ? -4 : -1, students: wasGreen ? -3 : 1 });
+      return l(`built ${name.en}`, `建成了${name.zh}`);
+    },
+  },
+  {
+    id: 'build_commons',
+    name: l('Student Center', '学生中心'),
+    category: 'infrastructure',
+    description: l(
+      'Dining, study and student organizations under one roof. Counts as academic space and gives people a reason to stay on foot.',
+      '餐饮、自习和社团集于一处。计入教学空间，也让人们更愿意步行活动。',
+    ),
+    flavor: l('The climbing wall was not in the budget. The climbing wall is always in the drawings.', '攀岩墙不在预算里。攀岩墙永远在图纸里。'),
+    minYear: 1948,
+    tags: [
+      { label: l('Students ↑↑', '学生 ↑↑'), tone: 'good' },
+      { label: l('Uses land', '占用土地'), tone: 'bad' },
+    ],
+    cost: (s) => landPolicyCost(s, 170000),
+    sites: ['vacant', 'lot'],
+    capital: true,
+    unavailable: (s, arg) => (siteFor(s, arg, ['vacant', 'lot']) ? null : arg ? BAD_SITE : l('No suitable land left', '已无合适土地')),
+    apply: (s, arg) => {
+      const p = siteFor(s, arg, ['vacant', 'lot'])!;
+      setParcel(p, 'academic', s.year, l(`${s.year} Student Center`, `${s.year}学生中心`), 'commons');
+      applyEffects(s, { students: 9, president: 2, autoDependence: -1 });
+      return l('opened a new student center', '启用了新的学生中心');
+    },
+  },
+  {
+    id: 'build_housing',
+    name: l('Student Residences', '学生宿舍'),
+    category: 'infrastructure',
+    description: l(
+      'Students who live on campus do not drive to it. Bond-financed; rent covers most of the debt service.',
+      '住在校内的学生不需要开车来上学。债券融资，租金可覆盖大部分偿债支出。',
+    ),
+    flavor: l('Every bed is a parking space nobody needs.', '每多一张床，就少需要一个车位。'),
+    minYear: 1948,
+    tags: [
+      { label: l('Student driving ↓', '学生驾车 ↓'), tone: 'good' },
+      { label: l('Rent income', '租金收入'), tone: 'good' },
+      { label: l('Debt 20 yrs', '负债20年'), tone: 'bad' },
+    ],
+    cost: (s) => projectFinance(s, 'housing').upfront,
+    recurring: (s) => projectFinance(s, 'housing').annual,
+    sites: ['vacant', 'lot'],
+    capital: true,
+    unavailable: (s, arg) => (siteFor(s, arg, ['vacant', 'lot']) ? null : arg ? BAD_SITE : l('No suitable land left', '已无合适土地')),
+    apply: (s, arg) => {
+      const p = siteFor(s, arg, ['vacant', 'lot'])!;
+      const name = hashPick(HOUSE_NAMES, `${s.seed}-${s.year}-${p.id}-h`);
+      setParcel(p, 'housing', s.year, name);
+      issueBonds(s, 'housing', name);
+      applyEffects(s, { students: 6, neighborhood: 2, city: 2, autoDependence: -1.5 });
+      return l(`opened ${name.en}`, `启用了${name.zh}`);
+    },
+  },
+  {
+    id: 'expand_hospital',
+    name: l('Medical Center Expansion', '医学中心扩建'),
+    category: 'infrastructure',
+    description: l(
+      'New clinical floors for a growing hospital. It brings income and prestige, along with a workforce that arrives at 6 a.m. by car.',
+      '为不断发展的医院增建诊疗楼层。带来收入和声望，也带来一批早上六点开车上班的员工。',
+    ),
+    flavor: l('Healing requires a drop-off zone.', '治病救人，先得有落客区。'),
+    minYear: 1953,
+    tags: [
+      { label: l('Hospital ↑↑', '医院 ↑↑'), tone: 'good' },
+      { label: l('Demand ↑', '需求 ↑'), tone: 'bad' },
+      { label: l('Debt 20 yrs', '负债20年'), tone: 'bad' },
+    ],
+    cost: (s) => projectFinance(s, 'hospital').upfront,
+    recurring: (s) => projectFinance(s, 'hospital').annual,
+    sites: ['vacant', 'lot'],
+    capital: true,
+    unavailable: (s, arg) => (siteFor(s, arg, ['vacant', 'lot']) ? null : arg ? BAD_SITE : l('No suitable land left', '已无合适土地')),
+    apply: (s, arg) => {
+      const p = siteFor(s, arg, ['vacant', 'lot'])!;
+      const name = hashPick(CLINIC_NAMES, `${s.seed}-${s.year}-${p.id}-m`);
+      setParcel(p, 'hospital', s.year, name);
+      issueBonds(s, 'hospital', name);
+      applyEffects(s, { hospital: 14, president: 5, neighborhood: -3, autoDependence: 1 });
+      return l(`opened ${name.en}`, `启用了${name.zh}`);
+    },
+  },
+  {
+    id: 'create_green',
+    name: l('Public Green', '公共绿地'),
+    category: 'infrastructure',
+    description: l(
+      'Turn idle land into a quad or garden. Greens please nearly everyone and are the first thing paved when growth runs out of room.',
+      '把闲置土地变成草坪或花园。几乎人人喜欢，但用地紧张时它最先被铺平。',
+    ),
+    flavor: l('Protected in perpetuity, which on this campus means about fifteen years.', '“永久保护”——在这所校园里大约意味着十五年。'),
+    minYear: 1948,
+    tags: [
+      { label: l('Students ↑', '学生 ↑'), tone: 'good' },
+      { label: l('Neighbors ↑', '邻里 ↑'), tone: 'good' },
+    ],
+    cost: (s) => landPolicyCost(s, 40000),
+    sites: ['vacant'],
+    capital: true,
+    unavailable: (s, arg) => (siteFor(s, arg, ['vacant']) ? null : arg ? BAD_SITE : l('No vacant land left', '已无空地')),
+    apply: (s, arg) => {
+      setParcel(siteFor(s, arg, ['vacant'])!, 'green', s.year);
+      applyEffects(s, { students: 3, neighborhood: 3, sustainability: 4 });
+      return l('laid out a new public green', '新建了一片公共绿地');
+    },
+  },
+  {
+    id: 'acquire_land',
+    name: l('Acquire Elm Street Block', '收购榆树街街区'),
+    category: 'infrastructure',
+    description: l(
+      'Buy a block of rowhouses across Elm Street and add it to campus. Residents are displaced, and their neighbors will remember.',
+      '买下榆树街对面的一片联排住宅，并入校园。住户被迫搬迁，而他们的邻居不会忘记。',
+    ),
+    flavor: l('The master plan calls it “the eastern opportunity zone.” Forty families call it Elm Street.', '总体规划称之为“东部机遇区”。四十户人家称之为榆树街。'),
+    minYear: 1948,
+    tags: [
+      { label: l('+5 land units', '+5土地单位'), tone: 'good' },
+      { label: l('Homes lost', '住宅被拆'), tone: 'bad' },
+      { label: l('Neighbors ↓↓', '邻里 ↓↓'), tone: 'bad' },
+    ],
+    cost: (s) => landPolicyCost(s, 210000),
+    capital: true,
+    unavailable: (s, arg) => (landFor(s, arg, NEIGHBORHOOD_PARCELS) === undefined ? l('No blocks left to buy', '已无可收购的街区') : null),
+    apply: (s, arg) => {
+      s.parcels.push({ id: landFor(s, arg, NEIGHBORHOOD_PARCELS)!, type: 'vacant', since: s.year, condition: 100 });
+      applyEffects(s, { neighborhood: -11, city: -3, president: 3, inertia: 1 });
+      return l('bought and cleared a block of rowhouses across Elm Street', '收购并拆除了榆树街对面的一片联排住宅');
+    },
+  },
+  {
+    id: 'acquire_railyard',
+    name: l('Reclaim Rail Yard Parcel', '改造铁路场地块'),
+    category: 'infrastructure',
+    description: l(
+      'Clean up part of the disused rail yard west of campus. Nobody is displaced, but contaminated soil is expensive.',
+      '清理校园西侧废弃铁路场的一部分。没有人需要搬迁，但受污染的土壤处理起来很贵。',
+    ),
+    flavor: l('The soil report runs to four volumes and glows faintly.', '土壤报告共有四卷，还微微发光。'),
+    minYear: 1965,
+    tags: [
+      { label: l('+5 land units', '+5土地单位'), tone: 'good' },
+      { label: l('No displacement', '无人搬迁'), tone: 'good' },
+      { label: l('Costly cleanup', '清理昂贵'), tone: 'bad' },
+    ],
+    cost: (s) => landPolicyCost(s, 330000),
+    capital: true,
+    unavailable: (s, arg) => (landFor(s, arg, RAILYARD_PARCELS) === undefined ? l('The rail yard is fully reclaimed', '铁路场已全部改造完毕') : null),
+    apply: (s, arg) => {
+      s.parcels.push({ id: landFor(s, arg, RAILYARD_PARCELS)!, type: 'vacant', since: s.year, condition: 100 });
+      applyEffects(s, { city: 5, neighborhood: 2, sustainability: 2, president: 2 });
+      return l('cleaned up part of the old rail yard for campus use', '清理了旧铁路场的一部分供校园使用');
+    },
+  },
+  {
+    id: 'solar_canopy',
+    name: l('Solar Canopies', '光伏车棚'),
+    category: 'infrastructure',
+    description: l(
+      'Cover lots and garage roofs with solar panels. Better optics and lower emissions; the cars underneath are unchanged.',
+      '在停车场和停车楼顶加装光伏板。观感更好、排放更低；下面的车一辆没少。',
+    ),
+    flavor: l('A sustainable way to store unsustainable things.', '用可持续的方式存放不可持续的东西。'),
+    minYear: 2005,
+    tags: [
+      { label: l('Sustainability ↑', '可持续性 ↑'), tone: 'good' },
+      { label: l('Protects garages', '保护停车楼'), tone: 'good' },
+      { label: l('Lock-in ↑', '锁定效应 ↑'), tone: 'bad' },
+    ],
+    cost: (s) => Math.round(70000 * (countParcels(s, 'lot') + countParcels(s, 'garage')) * landCost(s) ** 0.4),
+    capital: true,
+    unavailable: (s) =>
+      s.flags.solarCanopy ? R.active : countParcels(s, 'lot') + countParcels(s, 'garage') === 0 ? l('Nothing to cover', '没有可覆盖的设施') : null,
+    apply: (s) => {
+      applyEffects(s, { sustainability: 5, students: 2, president: 3, inertia: 3, flags: { solarCanopy: true } });
+      return l('covered the remaining parking with solar canopies', '为现有停车设施加装了光伏车棚');
     },
   },
 
@@ -543,14 +919,69 @@ export const POLICIES: PolicyDef[] = [
     l('adopted parking cash-out and flexible commuting benefits', '实行了停车现金补偿和弹性通勤福利'),
   ),
 
+  tdmPolicy(
+    'transit_partnership', 'transitPartnership', l('Regional Transit Partnership', '区域公交合作'), 1965, 90000,
+    l(
+      'Co-fund frequent service with the city. Regional transit quality rises every turn the agreement stands.',
+      '与市政府共同出资增开班次。协议存续期间，区域公交质量每回合都会提升。',
+    ),
+    l('The university now has opinions about bus headways.', '学校如今对公交发车间隔也有了意见。'),
+    { students: 3, city: 6, sustainability: 2 },
+    l('signed a service partnership with the regional transit agency', '与区域公交机构签署了服务合作协议'),
+  ),
+  tdmPolicy(
+    'pedestrian_core', 'pedestrianCore', l('Close the Avenue to Cars', '大道改为步行街'), 1970, 160000,
+    l(
+      'Turn College Avenue into a tree-lined promenade. Walking and cycling grow; drivers move to the perimeter streets.',
+      '把学院大道改造成林荫步行街。步行和骑行增加，机动车转移到外围道路。',
+    ),
+    l('Three professors have asked where the avenue went. They were driving at the time.', '三位教授询问大道去哪儿了。他们当时正在开车。'),
+    { students: 6, faculty: -4, sustainability: 5, neighborhood: 1, inertia: -3 },
+    l('closed College Avenue to cars and planted it with trees', '禁止机动车驶入学院大道，并种上了树'),
+  ),
+  tdmPolicy(
+    'telework', 'telework', l('Flexible Work Agreement', '弹性办公协议'), 1995, 25000,
+    l(
+      'Let eligible staff work from home part of the week. Works far better once everyone owns a webcam.',
+      '允许符合条件的员工每周部分时间在家办公。等人人都有摄像头之后，效果会好得多。',
+    ),
+    l('Productivity is unchanged. Nobody can agree on what it was before.', '生产力没有变化。只是没人说得清以前是多少。'),
+    { faculty: 5, president: -2, sustainability: 2 },
+    l('adopted a flexible work agreement', '实行了弹性办公协议'),
+  ),
+
   // ---------------- Administrative ----------------
+  {
+    id: 'community_fund',
+    name: l('Community Benefits Agreement', '社区利益协议'),
+    category: 'administrative',
+    description: l(
+      'A standing commitment to local hiring, street trees and curb management. Builds trust before you need it.',
+      '在本地招聘、行道树和路边停车管理方面作出长期承诺。在需要信任之前先建立信任。',
+    ),
+    flavor: l('Signed at the church hall, with actual residents in the photograph.', '在教堂礼堂签署，照片里有真正的居民。'),
+    minYear: 1960,
+    tags: [
+      { label: l('Neighbors ↑', '邻里 ↑'), tone: 'good' },
+      { label: l('City ↑', '市政府 ↑'), tone: 'good' },
+      { label: l('Recurring cost', '持续性支出'), tone: 'bad' },
+    ],
+    cost: () => 50000,
+    recurring: (s) => commitmentAnnualCost(s, 'communityFund'),
+    unavailable: (s) => (hasCommitment(s, 'communityFund') ? R.active : null),
+    apply: (s) => {
+      addCommitment(s, 'communityFund');
+      applyEffects(s, { neighborhood: 8, city: 4 });
+      return l('signed a community benefits agreement with residents', '与居民签署了社区利益协议');
+    },
+  },
   {
     id: 'committee',
     name: l('Parking Advisory Committee', '停车咨询委员会'),
     category: 'administrative',
     description: l(
-      'Temporary political relief for all stakeholders. Accomplishes very little. Diminishing returns.',
-      '为所有利益相关方带来短暂的政治缓解。几乎一事无成。效果递减。',
+      'Temporary political relief and a little political capital. Accomplishes very little. Diminishing returns.',
+      '带来短暂的政治缓解和少量政治资本。几乎一事无成。效果递减。',
     ),
     flavor: l(
       'The committee will report back in eighteen months with a recommendation to continue studying.',
@@ -565,6 +996,7 @@ export const POLICIES: PolicyDef[] = [
     apply: (s) => {
       const fatigue = 1 / (1 + s.counters.committees * 0.35);
       applyEffects(s, {
+        politicalCapital: 9 * fatigue,
         faculty: 5 * fatigue,
         students: 3 * fatigue,
         neighborhood: 4 * fatigue,
@@ -580,8 +1012,8 @@ export const POLICIES: PolicyDef[] = [
     name: l('Grant Faculty Parking Privileges', '授予教职工停车特权'),
     category: 'administrative',
     description: l(
-      'Free reserved parking for tenured faculty. Very popular. Removes ~30% of parkers from paying. Very hard to reverse later.',
-      '为终身教职员工提供免费专用车位。非常受欢迎。约30%的停车者将不再付费。日后极难收回。',
+      'Free reserved parking for tenured faculty. Very popular. Roughly a quarter of parkers stop paying. Very hard to reverse later.',
+      '为终身教职员工提供免费专用车位。非常受欢迎。约四分之一的停车者将不再付费。日后极难收回。',
     ),
     flavor: l('A benefit is temporary until the second year, after which it is a tradition.', '福利在第一年是临时的，第二年起就成了传统。'),
     minYear: 1948,
@@ -683,9 +1115,35 @@ export const POLICIES: PolicyDef[] = [
   terminationPolicy('adminReserved'),
   terminationPolicy('enforcement'),
   terminationPolicy('sharedParking'),
+  terminationPolicy('transitPartnership'),
+  terminationPolicy('pedestrianCore'),
+  terminationPolicy('telework'),
+  terminationPolicy('communityFund'),
 ];
 
-export function getPolicy(id: string): PolicyDef | undefined {
+// ---------------------------------------------------------------------------
+// Actions: a policy, an optional argument (site or schedule) and an optional concession
+// ---------------------------------------------------------------------------
+
+export interface Action {
+  id: string;
+  arg?: string;
+  concession: boolean;
+}
+
+/** Action strings read `policy`, `policy@argument`, and end in `+` when a concession is attached. */
+export function parseAction(action: string): Action {
+  const concession = action.endsWith('+');
+  const body = concession ? action.slice(0, -1) : action;
+  const at = body.indexOf('@');
+  return at < 0 ? { id: body, concession } : { id: body.slice(0, at), arg: body.slice(at + 1), concession };
+}
+export function formatAction(a: Action): string {
+  return `${a.id}${a.arg !== undefined ? `@${a.arg}` : ''}${a.concession ? '+' : ''}`;
+}
+
+export function getPolicy(action: string): PolicyDef | undefined {
+  const { id } = parseAction(action);
   return POLICIES.find((p) => p.id === id);
 }
 
@@ -697,27 +1155,73 @@ export function isReversal(p: PolicyDef): boolean {
   return p.id.startsWith('end_');
 }
 
+/** Parcels a policy could be applied to right now. Empty for policies that need no site. */
+export function siteOptions(s: GameState, p: PolicyDef): number[] {
+  if (p.id === 'acquire_land') return NEIGHBORHOOD_PARCELS.filter((id) => !parcelById(s, id));
+  if (p.id === 'acquire_railyard') return RAILYARD_PARCELS.filter((id) => !parcelById(s, id));
+  return p.sites ? s.parcels.filter((x) => p.sites!.includes(x.type)).map((x) => x.id) : [];
+}
+
+export interface ActionQuote {
+  cost: number;
+  recurring: number;
+  approval: Approval;
+}
+
+/** Full price of an action in money and political capital. */
+export function quoteAction(s: GameState, action: string): ActionQuote | null {
+  const a = parseAction(action);
+  const p = getPolicy(action);
+  if (!p) return null;
+  const approval = approvalFor(s, a.id, a.concession);
+  const base = p.cost(s, a.arg);
+  const concession = a.concession && approval.body !== 'office' ? concessionCost(base) : 0;
+  return { cost: base + concession, recurring: p.recurring?.(s, a.arg) ?? 0, approval };
+}
+
 /**
- * Why the policy cannot be selected right now, given the actions already queued this turn.
+ * Why an action cannot be put on the agenda right now, given what is already queued.
  * Returns null when it can be chosen.
  */
-export function policyBlocker(s: GameState, p: PolicyDef, queued: string[]): L | null {
+export function policyBlocker(s: GameState, p: PolicyDef, queued: string[], arg?: string, concession = false): L | null {
   if (!isEraAvailable(p, s.year)) return l(`Unlocks in ${p.minYear}`, `${p.minYear}年解锁`);
-  if (queued.includes(p.id)) return l('Already selected', '已选择');
+  const others = queued.map(parseAction);
+  if (others.some((q) => q.id === p.id && (q.arg === arg || !p.sites))) return l('Already selected', '已选择');
+  if (arg !== undefined && p.id !== 'set_permits' && others.some((q) => q.arg === arg && q.id !== 'set_permits')) {
+    return l('This site is already on the agenda', '该地块已在议程中');
+  }
   if (queued.length >= MAX_ACTIONS_PER_TURN) return l('Action limit reached', '已达行动上限');
-  if (
-    p.category === 'pricing' &&
-    !isReversal(p) &&
-    queued.some((q) => getPolicy(q)?.category === 'pricing' && !q.startsWith('end_'))
-  ) {
+  if (p.category === 'pricing' && !isReversal(p) && others.some((q) => getPolicy(q.id)?.category === 'pricing' && !q.id.startsWith('end_'))) {
     return l('One pricing decision per turn', '每回合只能做一项定价决策');
   }
-  const reason = p.unavailable?.(s);
+  const limit = s.rules.capitalPerTurn;
+  if (p.capital && limit !== undefined && others.filter((q) => getPolicy(q.id)?.capital).length >= limit) {
+    return l(`Capital freeze: ${limit} construction project per turn`, `资本冻结：每回合限${limit}个建设项目`);
+  }
+  const reason = p.unavailable?.(s, arg);
   if (reason) return reason;
-  const queuedCost = queued.reduce((sum, q) => sum + (getPolicy(q)?.cost(s) ?? 0), 0);
-  const cost = p.cost(s);
-  if (cost > 0 && s.cash + C.CREDIT_LINE - queuedCost < cost) {
+  const quotes = queued.map((q) => quoteAction(s, q)).filter((q): q is ActionQuote => q !== null);
+  const quote = quoteAction(s, formatAction({ id: p.id, arg, concession }))!;
+  const spent = quotes.reduce((sum, q) => sum + q.cost, 0);
+  if (quote.cost > 0 && s.cash + C.CREDIT_LINE - spent < quote.cost) {
     return l('Insufficient funds (incl. credit line)', '资金不足（含信贷额度）');
+  }
+  if (quote.approval.dead) {
+    const body = BODIES[quote.approval.body].name;
+    return l(`The ${body.en} will not hear it`, `${body.zh}拒绝受理`);
+  }
+  if (s.politicalCapital - quotes.reduce((sum, q) => sum + q.approval.capital, 0) < quote.approval.capital) {
+    return l('Not enough political capital', '政治资本不足');
   }
   return null;
 }
+
+/** Total owed plus what a set of queued projects would add. */
+export const debtAfter = (s: GameState, queued: string[]) =>
+  totalDebt(s) +
+  queued.reduce((sum, q) => {
+    const id = parseAction(q).id;
+    const kind = id === 'build_garage' ? 'garage' : id === 'build_housing' ? 'housing' : id === 'expand_hospital' ? 'hospital' : null;
+    return sum + (kind ? projectFinance(s, kind).principal : 0);
+  }, 0);
+

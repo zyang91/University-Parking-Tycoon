@@ -3,8 +3,9 @@
  * Each choice mutates a draft state and returns a past-tense fragment completing the sentence
  * "…the university ___." / “……校方___。”
  */
-import { addCommitment, applyEffects, capacity, countParcels, findParcel, hasCommitment, landCost, removeCommitment, setParcel } from './state';
-import { l } from './text';
+import { addCommitment, applyEffects, capacity, countParcels, findParcel, hasCommitment, landCost, neighborhoodTaken, removeCommitment, setParcel } from './state';
+import { l, money } from './text';
+import { groupPrice, medicalNeed, modeSplit } from './travel';
 import type { EventDef, GameState, L } from './types';
 
 const fx = applyEffects;
@@ -16,6 +17,8 @@ function vacancyRatio(s: GameState): number {
   const cap = capacity(s);
   return cap > 0 ? Math.max(0, cap - s.demand) / cap : 0;
 }
+/** Mid-construction cost escalation: a fifth of what the turn's projects cost. */
+const overrun = (s: GameState) => Math.max(60_000, Math.round((s.bridge.capital * 0.2) / 1000) * 1000);
 const parkingParcels = (s: GameState) => countParcels(s, 'lot') + countParcels(s, 'garage');
 
 function freeGarage(s: GameState, name: L): boolean {
@@ -1315,6 +1318,386 @@ export const EVENTS: EventDef[] = [
         apply: (s) => {
           fx(s, { cash: -500000, faculty: 2 });
           return l('contributed its reserves to the central budget', '把储备金贡献给了学校中央预算');
+        },
+      },
+    ],
+  },
+  // ------------------------------------------------------------------ Governance and development
+  {
+    id: 'medical_expansion',
+    title: l('The Hospital Needs a Wing', '医院要扩建'),
+    eras: ['expansion', 'institutional', 'reform', 'modern'],
+    condition: (s) => countParcels(s, 'hospital') < medicalNeed(s) && !!findParcel(s, ['vacant', 'lot']),
+    weight: 2.5,
+    description: (s) =>
+      l(
+        `Beds are in hallways. The hospital's board will pay for most of a new wing if the university provides a site${findParcel(s, ['vacant']) ? '' : ', and the only sites left are parking lots'}.`,
+        `病床已经摆进了走廊。只要大学提供用地，医院董事会愿意承担新楼的大部分费用${findParcel(s, ['vacant']) ? '' : '——而仅剩的地块都是停车场'}。`,
+      ),
+    choices: [
+      {
+        label: l('Provide the site', '提供用地'),
+        detail: l('−$150k and one parcel. Hospital +16. More employees will drive in.', '−$15万，并让出一块地。医院 +16。会有更多员工开车上班。'),
+        unavailable: (s) => (findParcel(s, ['vacant', 'lot']) ? null : l('No site available', '没有可用地块')),
+        apply: (s) => {
+          const p = findParcel(s, ['vacant', 'lot'])!;
+          setParcel(p, 'hospital', s.year, l('the Harcourt Wing', '哈考特楼'));
+          fx(s, { cash: -150000, hospital: 16, president: 4, neighborhood: -2 });
+          return l('gave the hospital a site for its new wing', '为医院新楼提供了用地');
+        },
+      },
+      {
+        label: l('Offer remote parking and a shuttle instead', '改为提供远端停车和班车'),
+        detail: l('−$60k. Starts the campus shuttle. Hospital +4.', '−$6万。开通校园班车。医院 +4。'),
+        unavailable: (s) => (hasCommitment(s, 'shuttle') ? l('The shuttle already runs', '班车已在运行') : null),
+        apply: (s) => {
+          addCommitment(s, 'shuttle');
+          fx(s, { cash: -60000, hospital: 4, students: 1 });
+          return l('offered hospital staff a shuttle in place of a building site', '以班车代替用地，为医院员工提供接驳');
+        },
+      },
+      {
+        label: l('Keep the land for the university', '土地留给大学'),
+        detail: l('Hospital −12. President −3.', '医院 −12。校长 −3。'),
+        apply: (s) => {
+          fx(s, { hospital: -12, president: -3 });
+          return l('kept the land and lost the hospital’s goodwill', '留住了土地，失去了医院的好感');
+        },
+      },
+    ],
+  },
+  {
+    id: 'cost_overrun',
+    title: l('Steel Has Gone Up Again', '钢材又涨价了'),
+    eras: ['postwar', 'expansion', 'institutional', 'reform', 'modern'],
+    condition: (s) => s.sites.length > 0,
+    weight: 1.8,
+    description: (s) => {
+      const id = s.sites[0];
+      const name = s.parcels.find((p) => p.id === id)?.name;
+      return l(
+        `Material prices have jumped mid-construction${name ? ` at ${name.en}` : ''}. The contractor describes the original estimate as “a mood.”`,
+        `施工途中材料价格暴涨${name ? `，波及${name.zh}` : ''}。承包商把最初的预算形容为“一种心情”。`,
+      );
+    },
+    choices: [
+      {
+        label: l('Pay and finish on time', '付钱，按期完工'),
+        detail: (s) => l(`−${money(overrun(s), 'en')}. CFO −3.`, `−${money(overrun(s), 'zh')}。财务 −3。`),
+        apply: (s) => {
+          fx(s, { cash: -overrun(s), cfo: -3 });
+          return l('absorbed the overrun and finished on schedule', '消化了超支，按期完工');
+        },
+      },
+      {
+        label: l('Cut the landscaping and the bike racks', '砍掉绿化和自行车架'),
+        detail: l('−$40k. Students −3. Sustainability −3.', '−$4万。学生 −3。可持续性 −3。'),
+        apply: (s) => {
+          fx(s, { cash: -40000, students: -3, sustainability: -3 });
+          return l('value-engineered away everything pleasant', '以“价值工程”之名砍掉了所有令人愉快的东西');
+        },
+      },
+      {
+        label: l('Dispute the invoice', '对账单提出异议'),
+        detail: l('President −4. Costs 6 political capital.', '校长 −4。消耗6点政治资本。'),
+        unavailable: (s) => (s.politicalCapital < 6 ? l('Not enough political capital', '政治资本不足') : null),
+        apply: (s) => {
+          fx(s, { president: -4, politicalCapital: -6 });
+          return l('took the contractor to arbitration and won, eventually', '将承包商送上仲裁，最终胜诉');
+        },
+      },
+    ],
+  },
+  {
+    id: 'fee_protest',
+    title: l('Students Occupy the Permit Office', '学生占领停车证办公室'),
+    eras: ['expansion', 'institutional', 'reform', 'modern'],
+    condition: (s) => groupPrice(s, 'students') >= 130,
+    weight: (s) => Math.min(3.5, groupPrice(s, 'students') / 110),
+    description: (s) =>
+      l(
+        `A student permit now costs $${Math.round(groupPrice(s, 'students'))}. Two hundred students are sitting in the permit office with a banner and, it must be said, very good questions about where the money goes.`,
+        `学生停车证如今要$${Math.round(groupPrice(s, 'students'))}。两百名学生举着横幅坐在停车证办公室里——不得不说，他们对钱花到哪里去了问得很到位。`,
+      ),
+    choices: [
+      {
+        label: l('Cut the student rate by a quarter', '学生价降低四分之一'),
+        detail: l('Student permits −25%. Students +8. CFO −3.', '学生停车证 −25%。学生 +8。财务 −3。'),
+        apply: (s) => {
+          s.permits.students = Math.round(s.permits.students * 75) / 100;
+          fx(s, { students: 8, cfo: -3 });
+          return l('cut the student permit rate by a quarter', '将学生停车证价格下调四分之一');
+        },
+      },
+      {
+        label: l('Publish the books and fund transit', '公开账目，资助公交'),
+        detail: l('−$80k. Transit quality +4. Students +4. Capital +3.', '−$8万。公交质量 +4。学生 +4。政治资本 +3。'),
+        apply: (s) => {
+          fx(s, { cash: -80000, transitQuality: 4, students: 4, politicalCapital: 3 });
+          return l('opened the parking accounts to students and moved money into transit', '向学生公开停车账目，并将资金投入公交');
+        },
+      },
+      {
+        label: l('Wait for finals week', '等到期末考试周'),
+        detail: l('Students −8. President −3.', '学生 −8。校长 −3。'),
+        apply: (s) => {
+          fx(s, { students: -8, president: -3 });
+          return l('waited out the protest until final exams', '拖到期末考试，等抗议自行消散');
+        },
+      },
+    ],
+  },
+  {
+    id: 'parking_minimums',
+    title: l('The City Writes a Parking Code', '市政府制定停车规范'),
+    eras: ['postwar', 'expansion'],
+    description: () =>
+      l(
+        'A new zoning ordinance would require a fixed number of off-street spaces for every new building, borrowed from a table that no one can source.',
+        '一项新的分区条例要求每栋新建筑都配建固定数量的路外车位，标准取自一张谁也说不清出处的表格。',
+      ),
+    choices: [
+      {
+        label: l('Comply and pave ahead', '遵守规定，提前铺设'),
+        detail: l('−$60k. +200 temporary spaces. City +5. Car dependence +3.', '−$6万。+200个临时车位。市政府 +5。汽车依赖 +3。'),
+        apply: (s) => {
+          fx(s, { cash: -60000, bonusCapacity: 200, city: 5, autoDependence: 3, inertia: 2 });
+          return l('complied with the new parking minimums and then some', '遵守了新的停车配建标准，而且超额完成');
+        },
+      },
+      {
+        label: l('Negotiate a campus-wide exemption', '争取全校豁免'),
+        detail: l('Costs 8 political capital. Inertia −4. City −2.', '消耗8点政治资本。惯性 −4。市政府 −2。'),
+        unavailable: (s) => (s.politicalCapital < 8 ? l('Not enough political capital', '政治资本不足') : null),
+        apply: (s) => {
+          fx(s, { politicalCapital: -8, inertia: -4, city: -2 });
+          return l('won a campus-wide exemption from parking minimums', '为全校争取到停车配建标准的豁免');
+        },
+      },
+    ],
+  },
+  {
+    id: 'parking_tax',
+    title: l('A Tax on Every Space', '每个车位都要交税'),
+    eras: ['institutional', 'reform', 'modern'],
+    condition: (s) => !s.flags.parkingTax,
+    weight: 1.3,
+    description: () =>
+      l(
+        'City council needs revenue and has noticed that the university sells parking. A 12% municipal parking tax is on Tuesday’s agenda.',
+        '市议会缺钱，并注意到大学在卖车位。一项12%的市政停车税已列入周二议程。',
+      ),
+    choices: [
+      {
+        label: l('Accept the tax', '接受征税'),
+        detail: l('12% of permit revenue, permanently. City +8.', '永久缴纳停车证收入的12%。市政府 +8。'),
+        apply: (s) => {
+          fx(s, { city: 8, neighborhood: 2, flags: { parkingTax: true } });
+          return l('accepted a 12% municipal parking tax', '接受了12%的市政停车税');
+        },
+      },
+      {
+        label: l('Offer a voluntary annual payment', '提出自愿年度捐助'),
+        detail: l('−$250k once. City +5. No tax.', '一次性 −$25万。市政府 +5。免征税。'),
+        apply: (s) => {
+          fx(s, { cash: -250000, city: 5 });
+          return l('made a voluntary payment to the city in lieu of taxes', '以自愿捐助代替缴税');
+        },
+      },
+      {
+        label: l('Lobby the council to kill it', '游说议会否决'),
+        detail: l('Costs 14 political capital. City −8.', '消耗14点政治资本。市政府 −8。'),
+        unavailable: (s) => (s.politicalCapital < 14 ? l('Not enough political capital', '政治资本不足') : null),
+        apply: (s) => {
+          fx(s, { politicalCapital: -14, city: -8 });
+          return l('lobbied the parking tax to death', '通过游说让停车税胎死腹中');
+        },
+      },
+    ],
+  },
+  {
+    id: 'expansion_opposition',
+    title: l('Elm Street Fights Back', '榆树街的反击'),
+    eras: ['expansion', 'institutional', 'reform', 'modern'],
+    condition: (s) => neighborhoodTaken(s) > 0 && !s.flags.annexSettled,
+    weight: 3,
+    description: (s) =>
+      l(
+        `Residents have formed the Elm Street Preservation League, and its lawyer is a Westbridge alumna. They want the university to stop at ${neighborhoodTaken(s)} ${neighborhoodTaken(s) === 1 ? 'block' : 'blocks'}.`,
+        `居民成立了榆树街保护联盟，代理律师正是西桥校友。他们要求大学就此止步，不得超过${neighborhoodTaken(s)}个街区。`,
+      ),
+    choices: [
+      {
+        label: l('Sign a boundary agreement', '签署边界协议'),
+        detail: l('−$120k. Neighbors +12. City +5. Costs 4 capital.', '−$12万。邻里 +12。市政府 +5。消耗4点政治资本。'),
+        apply: (s) => {
+          fx(s, { cash: -120000, neighborhood: 12, city: 5, politicalCapital: -4, flags: { annexSettled: true } });
+          return l('signed a boundary agreement with the Elm Street Preservation League', '与榆树街保护联盟签署了边界协议');
+        },
+      },
+      {
+        label: l('Build replacement housing', '建设安置住房'),
+        detail: l('−$320k. Neighbors +18. City +8.', '−$32万。邻里 +18。市政府 +8。'),
+        apply: (s) => {
+          fx(s, { cash: -320000, neighborhood: 18, city: 8, flags: { annexSettled: true } });
+          return l('paid for replacement housing nearby', '出资在附近建设安置住房');
+        },
+      },
+      {
+        label: l('See them in court', '法庭上见'),
+        detail: l('−$90k. Neighbors −12. City −5. President −4.', '−$9万。邻里 −12。市政府 −5。校长 −4。'),
+        apply: (s) => {
+          fx(s, { cash: -90000, neighborhood: -12, city: -5, president: -4 });
+          return l('fought the residents in court', '与居民对簿公堂');
+        },
+      },
+    ],
+  },
+  {
+    id: 'state_cuts',
+    title: l('The Appropriation Is Cut', '州政府削减拨款'),
+    eras: ['expansion', 'institutional', 'reform', 'modern'],
+    weight: 1.2,
+    description: () =>
+      l(
+        'The state has reduced its appropriation mid-year. The CFO has drawn a line under every department that owns something it could sell.',
+        '州政府年中削减了拨款。首席财务官在每个“还有东西可卖”的部门名下都画了一道线。',
+      ),
+    choices: [
+      {
+        label: l('Transfer reserves to the general fund', '向学校总预算划拨储备'),
+        detail: l('−$300k. CFO +8. President +5.', '−$30万。财务 +8。校长 +5。'),
+        apply: (s) => {
+          fx(s, { cash: -300000, cfo: 8, president: 5 });
+          return l('sent parking reserves to rescue the general fund', '用停车储备金救援学校总预算');
+        },
+      },
+      {
+        label: l('Defer maintenance for a cycle', '推迟一轮维护'),
+        detail: l('+$120k. Garages −18 condition. CFO +3.', '+$12万。停车楼状况 −18。财务 +3。'),
+        unavailable: (s) => (countParcels(s, 'garage') > 0 ? null : l('No garages to neglect', '没有停车楼可供忽视')),
+        apply: (s) => {
+          for (const p of s.parcels) if (p.type === 'garage') p.condition = Math.max(0, p.condition - 18);
+          fx(s, { cash: 120000, cfo: 3 });
+          return l('deferred garage maintenance to balance the budget', '为平衡预算推迟了停车楼维护');
+        },
+      },
+      {
+        label: l('Defend the department’s budget', '捍卫部门预算'),
+        detail: l('Costs 8 political capital. CFO −8.', '消耗8点政治资本。财务 −8。'),
+        unavailable: (s) => (s.politicalCapital < 8 ? l('Not enough political capital', '政治资本不足') : null),
+        apply: (s) => {
+          fx(s, { politicalCapital: -8, cfo: -8, faculty: 1 });
+          return l('protected its own budget at the expense of everyone else’s', '保住了自己的预算，代价由其他部门承担');
+        },
+      },
+    ],
+  },
+  {
+    id: 'route_cuts',
+    title: l('Route 9 Is Leaving Us', '9路公交要停运了'),
+    eras: ['modern', 'reform'],
+    weight: 1.4,
+    description: () =>
+      l(
+        'Regional ridership has fallen and the transit agency plans to cut evening service to campus. The last bus would leave before the last seminar ends.',
+        '区域客流下滑，公交机构计划取消通往校园的夜间班次。末班车会在最后一节研讨课结束之前开走。',
+      ),
+    choices: [
+      {
+        label: l('Underwrite evening service', '出资保留夜间班次'),
+        detail: l('−$180k. Transit quality +5. Students +4. City +4.', '−$18万。公交质量 +5。学生 +4。市政府 +4。'),
+        apply: (s) => {
+          fx(s, { cash: -180000, transitQuality: 5, students: 4, city: 4 });
+          return l('underwrote evening bus service', '出资保留了夜间公交');
+        },
+      },
+      {
+        label: l('Let the route go', '任其停运'),
+        detail: l('Transit quality −10. Students −5. Car dependence +2.', '公交质量 −10。学生 −5。汽车依赖 +2。'),
+        apply: (s) => {
+          fx(s, { transitQuality: -10, students: -5, autoDependence: 2 });
+          return l('let evening bus service disappear', '任由夜间公交消失');
+        },
+      },
+    ],
+  },
+  {
+    id: 'empty_decks',
+    title: l('What Is a Garage For?', '停车楼还有什么用？'),
+    eras: ['modern'],
+    condition: (s) => countParcels(s, 'garage') > 0 && vacancyRatio(s) > 0.15,
+    weight: 2,
+    description: () =>
+      l(
+        'With whole decks sitting empty, a developer, a robotics lab and a pickleball league have each asked for one. The robotics lab brought drawings.',
+        '整层整层的停车位空着，一位开发商、一个机器人实验室和一个匹克球联盟都来要场地。机器人实验室还带了图纸。',
+      ),
+    choices: [
+      {
+        label: l('Convert the oldest garage to labs', '把最老的停车楼改成实验室'),
+        detail: l('−$250k. One garage becomes academic space. President +6. Faculty −3.', '−$25万。一座停车楼变为教学空间。校长 +6。教职工 −3。'),
+        unavailable: (s) => (countParcels(s, 'garage') > 0 ? null : l('No garages to convert', '没有可改造的停车楼')),
+        apply: (s) => {
+          const p = s.parcels.filter((x) => x.type === 'garage').sort((a, b) => a.condition - b.condition)[0];
+          setParcel(p, 'academic', s.year, l('the Deck Laboratories', '停车楼实验室'));
+          s.counters.conversionsToAcademic++;
+          fx(s, { cash: -250000, president: 6, faculty: -3, inertia: -6, sustainability: 4 });
+          return l('converted an aging garage into laboratories', '把一座老旧停车楼改造成了实验室');
+        },
+      },
+      {
+        label: l('Rent decks to the city', '把楼层租给市政府'),
+        detail: l('+$220k. City +6. Neighbors +3.', '+$22万。市政府 +6。邻里 +3。'),
+        apply: (s) => {
+          fx(s, { cash: 220000, city: 6, neighborhood: 3 });
+          return l('leased empty decks to the city for resident parking', '将空置楼层租给市政府供居民停车');
+        },
+      },
+      {
+        label: l('Wait for everyone to come back', '等大家都回来'),
+        detail: l('Inertia +3. CFO −3.', '惯性 +3。财务 −3。'),
+        apply: (s) => {
+          fx(s, { inertia: 3, cfo: -3 });
+          return l('waited for the commuters to return', '等待通勤者回归');
+        },
+      },
+    ],
+  },
+  {
+    id: 'climate_audit',
+    title: l('The Carbon Audit', '碳审计'),
+    eras: ['reform', 'modern'],
+    condition: (s) => !!s.flags.climatePlan,
+    weight: 1.6,
+    description: (s) =>
+      l(
+        `The auditors have counted the commuters. ${Math.round(modeSplit(s).drive * 100)}% of trips to campus are made by car, which the climate plan describes, in a footnote, as “to be determined.”`,
+        `审计人员统计了通勤者。前往校园的出行有${Math.round(modeSplit(s).drive * 100)}%靠汽车完成——气候规划在脚注里把这部分写作“待定”。`,
+      ),
+    choices: [
+      {
+        label: l('Commit to a car-trip cap', '承诺设定车行上限'),
+        detail: l('Demand −6%. Sustainability +7. Faculty −5. City +4.', '需求 −6%。可持续性 +7。教职工 −5。市政府 +4。'),
+        apply: (s) => {
+          fx(s, { demandModifierMult: 0.94, sustainability: 7, faculty: -5, city: 4 });
+          return l('adopted a binding cap on car trips to campus', '通过了具有约束力的车行上限');
+        },
+      },
+      {
+        label: l('Buy offsets', '购买碳抵消'),
+        detail: l('−$200k. Sustainability +2. President +2.', '−$20万。可持续性 +2。校长 +2。'),
+        apply: (s) => {
+          fx(s, { cash: -200000, sustainability: 2, president: 2 });
+          return l('purchased offsets in a forest it has never seen', '购买了一片从未见过的森林的碳抵消额度');
+        },
+      },
+      {
+        label: l('Question the methodology', '质疑方法论'),
+        detail: l('Sustainability −5. Students −6.', '可持续性 −5。学生 −6。'),
+        apply: (s) => {
+          fx(s, { sustainability: -5, students: -6 });
+          return l('questioned the audit’s methodology at length', '对审计方法提出了冗长的质疑');
         },
       },
     ],
